@@ -60,26 +60,27 @@ func (n *testPeerNode) start(t *testing.T) {
 	users.ReplaceAll([]protocol.User{{ID: "u1", PSK: n.psk}})
 	n.rep = protocol.NewReplayCache(120*time.Second, 10000)
 
-	var meshErr error
-	n.mesh, meshErr = transport.NewPeerMeshWithSecret(n.meshListen, n.meshRemote, []byte("test-mesh-secret-key-32-bytes-01"), func(sid, uh [16]byte, f *protocol.Frame) {
-		n.mgr.HandleMeshFrame(sid, uh, f)
-	})
-	if meshErr != nil {
-		t.Fatalf("mesh init failed: %v", meshErr)
-	}
-	if err := n.mesh.Start(); err != nil {
-		t.Fatalf("mesh start failed: %v", err)
-	}
-
-	n.mgr = session.NewManager(session.ManagerConfig{
+	mgr := session.NewManager(session.ManagerConfig{
 		LocalPeerID: n.peerID,
-		Mesh:        n.mesh,
 		OnAuth: func(auth *protocol.AuthHeader) {
 			if auth.Role == protocol.RoleDuplex {
 				n.duplexCount.Add(1)
 			}
 		},
 	})
+	n.mgr = mgr
+
+	var meshErr error
+	n.mesh, meshErr = transport.NewPeerMeshWithSecret(n.meshListen, n.meshRemote, []byte("test-mesh-secret-key-32-bytes-01"), func(sid, uh [16]byte, f *protocol.Frame) {
+		mgr.HandleMeshFrame(sid, uh, f)
+	})
+	if meshErr != nil {
+		t.Fatalf("mesh init failed: %v", meshErr)
+	}
+	mgr.SetMesh(n.mesh)
+	if err := n.mesh.Start(); err != nil {
+		t.Fatalf("mesh start failed: %v", err)
+	}
 
 	ln, err := tls.Listen("tcp", n.addr, &tls.Config{
 		Certificates: []tls.Certificate{n.cert},
@@ -120,8 +121,7 @@ func (n *testPeerNode) start(t *testing.T) {
 	}()
 }
 
-// stop 模拟节点宕机/IP 被封：关闭监听并切断所有现有连接
-func (n *testPeerNode) stop() {
+// stop 妯℃嫙鑺傜偣瀹曟満/IP 琚皝锛氬叧闂洃鍚苟鍒囨柇鎵€鏈夌幇鏈夎繛鎺?func (n *testPeerNode) stop() {
 	n.mu.Lock()
 	if n.ln != nil {
 		_ = n.ln.Close()
@@ -192,8 +192,7 @@ func TestDuplexFailoverAndRecovery(t *testing.T) {
 	defer nodeA.stop()
 	defer nodeB.stop()
 
-	// 本地 TCP Echo 目标站
-	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// 鏈湴 TCP Echo 鐩爣绔?	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +228,7 @@ func TestDuplexFailoverAndRecovery(t *testing.T) {
 	defer sc.Close()
 	time.Sleep(250 * time.Millisecond)
 
-	// 1. 双活分离模式校验
+	// 1. 鍙屾椿鍒嗙妯″紡鏍￠獙
 	st1, up1, eg1, err := sc.DialStream(context.Background(), protocol.NetTCP, echoHost, echoPort)
 	if err != nil {
 		t.Fatalf("split dial failed: %v", err)
@@ -245,7 +244,7 @@ func TestDuplexFailoverAndRecovery(t *testing.T) {
 	}
 	_ = st1.Close()
 
-	// 2. 模拟 Peer-A 彻底宕机 -> 应自动降级至 Peer-B RoleDuplex
+	// 2. 妯℃嫙 Peer-A 褰诲簳瀹曟満 -> 搴旇嚜鍔ㄩ檷绾ц嚦 Peer-B RoleDuplex
 	nodeA.stop()
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
@@ -258,7 +257,7 @@ func TestDuplexFailoverAndRecovery(t *testing.T) {
 		t.Fatalf("expected Peer-B RoleDuplex failover, duplexMode=%v peerBDuplexConns=%d", sc.IsDuplexMode(), nodeB.duplexCount.Load())
 	}
 
-	// 3. 在单机 RoleDuplex 兜底模式下验证业务零中断
+	// 3. 鍦ㄥ崟鏈?RoleDuplex 鍏滃簳妯″紡涓嬮獙璇佷笟鍔￠浂涓柇
 	st2, up2, eg2, err := sc.DialStream(context.Background(), protocol.NetTCP, echoHost, echoPort)
 	if err != nil {
 		t.Fatalf("duplex fallback dial failed: %v", err)
@@ -274,7 +273,7 @@ func TestDuplexFailoverAndRecovery(t *testing.T) {
 	}
 	_ = st2.Close()
 
-	// 4. 恢复 Peer-A -> 客户端应自动退出 Duplex 恢复双活分离
+	// 4. 鎭㈠ Peer-A -> 瀹㈡埛绔簲鑷姩閫€鍑?Duplex 鎭㈠鍙屾椿鍒嗙
 	nodeA.start(t)
 	deadline = time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
@@ -303,7 +302,7 @@ func TestUDPStickyAndLargeDatagram(t *testing.T) {
 	defer nodeA.stop()
 	defer nodeB.stop()
 
-	// 本地 UDP Echo 服务
+	// 鏈湴 UDP Echo 鏈嶅姟
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -338,8 +337,7 @@ func TestUDPStickyAndLargeDatagram(t *testing.T) {
 	defer sc.Close()
 	time.Sleep(250 * time.Millisecond)
 
-	// 连续拨号 2 次同一 UDP 目标，验证粘性路由完全固定且上下行分离
-	st1, up1, eg1, err := sc.DialStream(context.Background(), protocol.NetUDP, udpHost, udpPort)
+	// 杩炵画鎷ㄥ彿 2 娆″悓涓€ UDP 鐩爣锛岄獙璇佺矘鎬ц矾鐢卞畬鍏ㄥ浐瀹氫笖涓婁笅琛屽垎绂?	st1, up1, eg1, err := sc.DialStream(context.Background(), protocol.NetUDP, udpHost, udpPort)
 	if err != nil {
 		t.Fatalf("udp dial 1 failed: %v", err)
 	}
@@ -355,7 +353,7 @@ func TestUDPStickyAndLargeDatagram(t *testing.T) {
 		t.Fatalf("expected sticky split UDP path, got (%d->%d) and (%d->%d)", up1, eg1, up2, eg2)
 	}
 
-	// 发送 10 个 1200 字节 UDP 大包（大于 768B 首窗块与 MaxSplit），验证不截断、不拆包
+	// 鍙戦€?10 涓?1200 瀛楄妭 UDP 澶у寘锛堝ぇ浜?768B 棣栫獥鍧椾笌 MaxSplit锛夛紝楠岃瘉涓嶆埅鏂€佷笉鎷嗗寘
 	recvBuf := make([]byte, 4096)
 	for i := 0; i < 10; i++ {
 		pkt := make([]byte, 1200)
