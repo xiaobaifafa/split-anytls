@@ -6,7 +6,7 @@ import (
 	"net"
 	"time"
 
-	"split-anytls/protocol"
+	"github.com/xiaobaifafa/split-anytls/protocol"
 )
 
 type PrefixConn struct {
