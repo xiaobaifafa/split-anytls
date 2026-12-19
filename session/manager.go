@@ -22,12 +22,12 @@ const (
 type TrafficCallback func(userHash [16]byte, upBytes, downBytes int64)
 
 type ManagerConfig struct {
-	LocalPeerID   uint8 // 0x01=PeerA, 0x02=PeerB
-	Mesh          *transport.PeerMesh
-	Padding       protocol.PaddingProfile
-	SessionIdle   time.Duration
-	DownBufBytes  int
-	OnTraffic     TrafficCallback // 落地端精准计费回调（可选）
+	LocalPeerID  uint8 // 0x01=PeerA, 0x02=PeerB
+	Mesh         *transport.PeerMesh
+	Padding      protocol.PaddingProfile
+	SessionIdle  time.Duration
+	DownBufBytes int
+	OnTraffic    TrafficCallback // 落地端精准计费回调（可选）
 }
 
 // Manager 服务端核心状态机：管理所有逻辑会话、外网流与跨机内网缝合
@@ -121,7 +121,6 @@ func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
 		// 若目标落地节点不是本机，直接零状态经 WireGuard 透传给对端
 		if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID && m.cfg.Mesh != nil {
 			if err := m.cfg.Mesh.Forward(sess.id, sess.userHash, f); err != nil {
-				// 转发失败时若为业务流，向本机下行回 RST 通知客户端快速感知
 				if f.StreamID != 0 {
 					_ = sess.enqueueDownlink(&protocol.Frame{
 						Cmd:      protocol.CmdRst,
@@ -198,8 +197,45 @@ type Session struct {
 
 type egressStream struct {
 	id      uint32
-	conn    net.Conn
 	recvWin *RecvWindow
+
+	mu       sync.Mutex
+	conn     net.Conn
+	upCh     chan []byte
+	upClosed bool
+}
+
+func (st *egressStream) sendUp(data []byte) (accepted bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.upClosed {
+		return false
+	}
+	select {
+	case st.upCh <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (st *egressStream) closeUp() {
+	st.mu.Lock()
+	if !st.upClosed {
+		st.upClosed = true
+		close(st.upCh)
+	}
+	st.mu.Unlock()
+}
+
+func (st *egressStream) closeConn() {
+	st.mu.Lock()
+	c := st.conn
+	st.conn = nil
+	st.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
 }
 
 func (s *Session) touch() {
@@ -283,162 +319,11 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 		}
 
 	case protocol.CmdOpenStream:
-		go s.openEgressStream(f.StreamID, f.Payload)
-
-	case protocol.CmdData:
+		// 立即注册流并挂载 upCh，解决拨号未完成时首包 CmdData 到达的异步竞态
+		st := &egressStream{
+			id:      f.StreamID,
+			recvWin: NewRecvWindow(WindowUpdateThresh),
+			upCh:    make(chan []byte, 128),
+		}
 		s.streamMu.Lock()
-		st, ok := s.streams[f.StreamID]
-		s.streamMu.Unlock()
-		if !ok {
-			_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: f.StreamID})
-			return
-		}
-		if len(f.Payload) == 0 {
-			return
-		}
-		n, err := st.conn.Write(f.Payload)
-		if err != nil {
-			s.closeStream(f.StreamID, true)
-			return
-		}
-		if s.mgr.cfg.OnTraffic != nil {
-			s.mgr.cfg.OnTraffic(s.userHash, int64(n), 0)
-		}
-		if delta := st.recvWin.Consume(n); delta > 0 {
-			_ = s.enqueueDownlink(&protocol.Frame{
-				Cmd:      protocol.CmdWindowUpdate,
-				StreamID: f.StreamID,
-				Payload:  EncodeUint32(delta),
-			})
-		}
-
-	case protocol.CmdFin:
-		s.streamMu.Lock()
-		st, ok := s.streams[f.StreamID]
-		s.streamMu.Unlock()
-		if ok {
-			if cw, ok := st.conn.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			} else {
-				s.closeStream(f.StreamID, false)
-			}
-		}
-
-	case protocol.CmdRst:
-		s.closeStream(f.StreamID, false)
-	}
-}
-
-func (s *Session) openEgressStream(streamID uint32, rawTarget []byte) {
-	target, err := protocol.DecodeTargetAddr(rawTarget)
-	if err != nil {
-		_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: streamID})
-		return
-	}
-
-	network := "tcp"
-	if target.NetType == protocol.NetUDP {
-		network = "udp"
-	}
-	addr := net.JoinHostPort(target.Host, strconv.Itoa(int(target.Port)))
-	conn, err := net.DialTimeout(network, addr, DefaultDialTimeout)
-	if err != nil {
-		_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: streamID})
-		return
-	}
-
-	st := &egressStream{
-		id:      streamID,
-		conn:    conn,
-		recvWin: NewRecvWindow(WindowUpdateThresh),
-	}
-	s.streamMu.Lock()
-	if s.closed.Load() {
-		s.streamMu.Unlock()
-		_ = conn.Close()
-		return
-	}
-	s.streams[streamID] = st
-	s.streamMu.Unlock()
-
-	s.readTargetLoop(st)
-}
-
-func (s *Session) readTargetLoop(st *egressStream) {
-	defer s.closeStream(st.id, false)
-
-	// 前 16 次读取使用小块，保证首窗内每帧直接 1:1 映射 Seq 并叠加动态填充，避免分片重放边界问题
-	smallBuf := make([]byte, 768)
-	largeBuf := make([]byte, 16384)
-	pktCount := 0
-
-	for {
-		buf := largeBuf
-		if pktCount < s.mgr.cfg.Padding.WindowPackets {
-			buf = smallBuf
-		}
-		n, err := st.conn.Read(buf)
-		if n > 0 {
-			pktCount++
-			s.touch()
-			payload := make([]byte, n)
-			copy(payload, buf[:n])
-
-			if s.mgr.cfg.OnTraffic != nil {
-				s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
-			}
-			if enqErr := s.enqueueDownlink(&protocol.Frame{
-				Cmd:      protocol.CmdData,
-				StreamID: st.id,
-				Payload:  payload,
-			}); enqErr != nil {
-				return
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdFin, StreamID: st.id})
-			} else {
-				_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: st.id})
-			}
-			return
-		}
-	}
-}
-
-func (s *Session) closeStream(streamID uint32, sendRst bool) {
-	s.streamMu.Lock()
-	st, ok := s.streams[streamID]
-	if ok {
-		delete(s.streams, streamID)
-	}
-	s.streamMu.Unlock()
-
-	if ok {
-		_ = st.conn.Close()
-	}
-	if sendRst {
-		_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: streamID})
-	}
-}
-
-func (s *Session) closeAll() {
-	if !s.closed.CompareAndSwap(false, true) {
-		return
-	}
-	s.downMu.Lock()
-	if s.downCancel != nil {
-		s.downCancel()
-	}
-	if s.downConn != nil {
-		_ = s.downConn.Close()
-	}
-	s.downMu.Unlock()
-
-	s.streamMu.Lock()
-	for id, st := range s.streams {
-		_ = st.conn.Close()
-		delete(s.streams, id)
-	}
-	s.streamMu.Unlock()
-}
+		if s
