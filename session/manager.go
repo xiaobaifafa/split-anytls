@@ -14,33 +14,52 @@ import (
 )
 
 const (
-DefaultDownlinkBufBytes = 1024 * 1024 // 单会话下行续传缓冲上限 1MB
-MaxStreamUpQueueBytes   = 1024 * 1024 // 单流上行队列字节上限 1MB（高于 512KB 信用窗，防分片误杀与 OOM）
-DefaultSessionIdleTTL   = 90 * time.Second
-DefaultDialTimeout      = 8 * time.Second
-DefaultUDPIdleTimeout   = 60 * time.Second
+DefaultDownlinkBufBytes     = 1024 * 1024 // 单会话下行续传缓冲上限 1MB
+MaxStreamUpQueueBytes       = 1024 * 1024 // 单流上行队列字节上限 1MB
+DefaultSessionIdleTTL       = 90 * time.Second
+DefaultDialTimeout          = 8 * time.Second
+DefaultUDPIdleTimeout       = 60 * time.Second
+DefaultMaxSessions          = 4096
+DefaultMaxStreamsPerSession = 256
+DefaultMaxStreamsPerUser    = 1024
+DefaultMaxGlobalStreams     = 8192
+DefaultMaxConcurrentDials   = 256
 )
 
 type TrafficCallback func(userHash [16]byte, upBytes, downBytes int64)
 type AuthCallback func(auth *protocol.AuthHeader)
 
 type ManagerConfig struct {
-LocalPeerID    uint8 // 0x01=PeerA, 0x02=PeerB
-Mesh           *transport.PeerMesh
-Padding        protocol.PaddingProfile
-SessionIdle    time.Duration
-UDPIdleTimeout time.Duration
-DownBufBytes   int
-OnTraffic      TrafficCallback // 落地端精准计费回调（可选）
-OnAuth         AuthCallback    // 连接角色观测回调（可选）
+LocalPeerID          uint8 // 0x01=PeerA, 0x02=PeerB
+Mesh                 *transport.PeerMesh
+Padding              protocol.PaddingProfile
+SessionIdle          time.Duration
+UDPIdleTimeout       time.Duration
+DownBufBytes         int
+MaxSessions          int
+MaxStreamsPerSession int
+MaxStreamsPerUser    int
+MaxGlobalStreams     int
+MaxConcurrentDials   int
+OnTraffic            TrafficCallback
+OnAuth               AuthCallback
 }
 
-// Manager 服务端核心状态机：管理所有逻辑会话、外网流与跨机内网缝合
+// Manager 服务端核心状态机：管理逻辑会话、流并发配额、外网落地与跨机内网缝合
 type Manager struct {
-cfg      ManagerConfig
+cfg     ManagerConfig
+mesh    atomic.Pointer[transport.PeerMesh]
+dialSem chan struct{}
+
 mu       sync.RWMutex
 sessions map[[16]byte]*Session
-stopCh   chan struct{}
+
+quotaMu       sync.Mutex
+globalStreams int
+userStreams   map[[16]byte]int
+
+stopCh    chan struct{}
+closeOnce sync.Once
 }
 
 func NewManager(cfg ManagerConfig) *Manager {
@@ -56,22 +75,79 @@ cfg.DownBufBytes = DefaultDownlinkBufBytes
 if cfg.Padding.WindowPackets == 0 {
 cfg.Padding = protocol.DefaultPaddingProfile()
 }
+if cfg.MaxSessions <= 0 {
+cfg.MaxSessions = DefaultMaxSessions
+}
+if cfg.MaxStreamsPerSession <= 0 {
+cfg.MaxStreamsPerSession = DefaultMaxStreamsPerSession
+}
+if cfg.MaxStreamsPerUser <= 0 {
+cfg.MaxStreamsPerUser = DefaultMaxStreamsPerUser
+}
+if cfg.MaxGlobalStreams <= 0 {
+cfg.MaxGlobalStreams = DefaultMaxGlobalStreams
+}
+if cfg.MaxConcurrentDials <= 0 {
+cfg.MaxConcurrentDials = DefaultMaxConcurrentDials
+}
+
 m := &Manager{
-cfg:      cfg,
-sessions: make(map[[16]byte]*Session),
-stopCh:   make(chan struct{}),
+cfg:         cfg,
+dialSem:     make(chan struct{}, cfg.MaxConcurrentDials),
+sessions:    make(map[[16]byte]*Session),
+userStreams: make(map[[16]byte]int),
+stopCh:      make(chan struct{}),
+}
+if cfg.Mesh != nil {
+m.mesh.Store(cfg.Mesh)
 }
 go m.reapIdleLoop()
 return m
 }
 
-func (m *Manager) getOrCreateSession(sessionID, userHash [16]byte) *Session {
+// SetMesh 在启动 Mesh 监听前原子绑定内网转发器，消除初始化窗口空指针风险
+func (m *Manager) SetMesh(mesh *transport.PeerMesh) {
+m.mesh.Store(mesh)
+}
+
+func (m *Manager) tryAcquireStreamQuota(userHash [16]byte) bool {
+m.quotaMu.Lock()
+defer m.quotaMu.Unlock()
+if m.globalStreams >= m.cfg.MaxGlobalStreams || m.userStreams[userHash] >= m.cfg.MaxStreamsPerUser {
+return false
+}
+m.globalStreams++
+m.userStreams[userHash]++
+return true
+}
+
+func (m *Manager) releaseStreamQuota(userHash [16]byte) {
+m.quotaMu.Lock()
+if m.globalStreams > 0 {
+m.globalStreams--
+}
+if cnt := m.userStreams[userHash] - 1; cnt <= 0 {
+delete(m.userStreams, userHash)
+} else {
+m.userStreams[userHash] = cnt
+}
+m.quotaMu.Unlock()
+}
+
+// getOrCreateSession 获取或创建会话，强制校验 UserHash 归属与全局会话数上限
+func (m *Manager) getOrCreateSession(sessionID, userHash [16]byte) (*Session, bool) {
 m.mu.Lock()
 defer m.mu.Unlock()
 
 if s, ok := m.sessions[sessionID]; ok {
+if s.userHash != userHash {
+return nil, false
+}
 s.touch()
-return s
+return s, true
+}
+if len(m.sessions) >= m.cfg.MaxSessions {
+return nil, false
 }
 s := &Session{
 id:         sessionID,
@@ -83,14 +159,22 @@ streams:    make(map[uint32]*egressStream),
 }
 s.touch()
 m.sessions[sessionID] = s
-return s
+return s, true
 }
 
 func (m *Manager) HandleClientConn(conn net.Conn, auth *protocol.AuthHeader) {
+if auth == nil {
+_ = conn.Close()
+return
+}
 if m.cfg.OnAuth != nil {
 m.cfg.OnAuth(auth)
 }
-sess := m.getOrCreateSession(auth.SessionID, auth.UserHash)
+sess, ok := m.getOrCreateSession(auth.SessionID, auth.UserHash)
+if !ok {
+_ = conn.Close()
+return
+}
 
 switch auth.Role {
 case protocol.RoleUp:
@@ -104,11 +188,17 @@ case protocol.RoleDuplex:
 go sess.attachDownlink(conn, auth.LastAckSeq)
 defer conn.Close()
 m.readUplinkLoop(conn, sess)
+
+default:
+_ = conn.Close()
 }
 }
 
 func (m *Manager) HandleMeshFrame(sessionID, userHash [16]byte, f *protocol.Frame) {
-sess := m.getOrCreateSession(sessionID, userHash)
+sess, ok := m.getOrCreateSession(sessionID, userHash)
+if !ok {
+return
+}
 sess.processLocalUplinkFrame(f)
 }
 
@@ -124,8 +214,9 @@ if f.Cmd == protocol.CmdDrainConn {
 return
 }
 
-if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID && m.cfg.Mesh != nil {
-if err := m.cfg.Mesh.Forward(sess.id, sess.userHash, f); err != nil {
+if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID {
+if mesh := m.mesh.Load(); mesh != nil {
+if err := mesh.Forward(sess.id, sess.userHash, f); err != nil {
 if f.StreamID != 0 {
 _ = sess.enqueueDownlink(&protocol.Frame{
 Cmd:      protocol.CmdRst,
@@ -134,6 +225,7 @@ StreamID: f.StreamID,
 }
 }
 continue
+}
 }
 
 sess.processLocalUplinkFrame(f)
@@ -168,6 +260,7 @@ return
 }
 
 func (m *Manager) Close() {
+m.closeOnce.Do(func() {
 close(m.stopCh)
 m.mu.Lock()
 all := make([]*Session, 0, len(m.sessions))
@@ -179,6 +272,7 @@ m.mu.Unlock()
 for _, s := range all {
 s.closeAll()
 }
+})
 }
 
 type Session struct {
@@ -277,7 +371,7 @@ s.lastActive.Store(time.Now().UnixNano())
 
 func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 s.touch()
-s.ringBuf.Ack(lastAckSeq)
+sentSeq := s.ringBuf.AckAndClamp(lastAckSeq)
 
 ctx, cancel := context.WithCancel(context.Background())
 
@@ -298,7 +392,6 @@ _ = conn.Close()
 }()
 
 shaper := protocol.NewShaper(s.mgr.cfg.Padding)
-sentSeq := lastAckSeq
 
 for {
 frames := s.ringBuf.ReplayFrom(sentSeq)
@@ -350,18 +443,33 @@ s.ringBuf.Ack(ack)
 }
 
 case protocol.CmdOpenStream:
+if f.StreamID == 0 {
+return
+}
 st := &egressStream{
 id:       f.StreamID,
 recvWin:  NewRecvWindow(WindowUpdateThresh),
 upNotify: make(chan struct{}, 1),
 }
+
 s.streamMu.Lock()
 if s.closed.Load() {
 s.streamMu.Unlock()
 return
 }
+// 严禁覆盖已有 StreamID，防止孤儿连接与错误投递
+if _, exists := s.streams[f.StreamID]; exists {
+s.streamMu.Unlock()
+return
+}
+if len(s.streams) >= s.mgr.cfg.MaxStreamsPerSession || !s.mgr.tryAcquireStreamQuota(s.userHash) {
+s.streamMu.Unlock()
+_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: f.StreamID})
+return
+}
 s.streams[f.StreamID] = st
 s.streamMu.Unlock()
+
 go s.openEgressStream(st, f.Payload)
 
 case protocol.CmdData:
@@ -376,7 +484,7 @@ if len(f.Payload) == 0 {
 return
 }
 if !st.sendUp(f.Payload) {
-s.closeStream(f.StreamID, true)
+s.closeStreamObj(st, true)
 }
 
 case protocol.CmdFin:
@@ -395,7 +503,17 @@ s.closeStream(f.StreamID, false)
 func (s *Session) openEgressStream(st *egressStream, rawTarget []byte) {
 target, err := protocol.DecodeTargetAddr(rawTarget)
 if err != nil {
-s.closeStream(st.id, true)
+s.closeStreamObj(st, true)
+return
+}
+
+// 受控并发拨号信号量，防止海量慢目标连接耗尽 FD 与协程
+timer := time.NewTimer(3 * time.Second)
+select {
+case s.mgr.dialSem <- struct{}{}:
+timer.Stop()
+case <-timer.C:
+s.closeStreamObj(st, true)
 return
 }
 
@@ -405,13 +523,14 @@ network = "udp"
 }
 addr := net.JoinHostPort(target.Host, strconv.Itoa(int(target.Port)))
 conn, err := net.DialTimeout(network, addr, DefaultDialTimeout)
+<-s.mgr.dialSem
 if err != nil {
-s.closeStream(st.id, true)
+s.closeStreamObj(st, true)
 return
 }
 
 s.streamMu.Lock()
-if _, exists := s.streams[st.id]; !exists || s.closed.Load() {
+if cur, exists := s.streams[st.id]; !exists || cur != st || s.closed.Load() {
 s.streamMu.Unlock()
 _ = conn.Close()
 return
@@ -430,7 +549,7 @@ break
 }
 n, wErr := conn.Write(data)
 if wErr != nil {
-s.closeStream(st.id, true)
+s.closeStreamObj(st, true)
 return
 }
 if s.mgr.cfg.OnTraffic != nil {
@@ -445,7 +564,7 @@ Payload:  EncodeUint32(delta),
 }
 }
 if target.NetType == protocol.NetUDP {
-s.closeStream(st.id, false)
+s.closeStreamObj(st, false)
 return
 }
 if cw, ok := conn.(interface{ CloseWrite() error }); ok {
@@ -457,26 +576,29 @@ s.readTargetLoop(st, conn)
 }
 
 func (s *Session) readTargetLoop(st *egressStream, conn net.Conn) {
-defer s.closeStream(st.id, false)
+defer s.closeStreamObj(st, false)
 
 if st.netType == protocol.NetUDP {
-udpBuf := make([]byte, protocol.MaxPayloadSize)
+// 多分配 1 字节以检测超限 UDP 数据报，避免静默截断损坏应用层包
+udpBuf := make([]byte, protocol.MaxPayloadSize+1)
 for {
 _ = conn.SetReadDeadline(time.Now().Add(s.mgr.cfg.UDPIdleTimeout))
 n, err := conn.Read(udpBuf)
 if n > 0 {
 s.touch()
+if n <= protocol.MaxPayloadSize {
 payload := make([]byte, n)
 copy(payload, udpBuf[:n])
-if s.mgr.cfg.OnTraffic != nil {
-s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
-}
 if enqErr := s.enqueueDownlink(&protocol.Frame{
 Cmd:      protocol.CmdData,
 StreamID: st.id,
 Payload:  payload,
 }); enqErr != nil {
 return
+}
+if s.mgr.cfg.OnTraffic != nil {
+s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
+}
 }
 }
 if err != nil {
@@ -502,15 +624,16 @@ s.touch()
 payload := make([]byte, n)
 copy(payload, buf[:n])
 
-if s.mgr.cfg.OnTraffic != nil {
-s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
-}
 if enqErr := s.enqueueDownlink(&protocol.Frame{
 Cmd:      protocol.CmdData,
 StreamID: st.id,
 Payload:  payload,
 }); enqErr != nil {
 return
+}
+// 确认入队成功后再计入下行流量
+if s.mgr.cfg.OnTraffic != nil {
+s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
 }
 }
 if err != nil {
@@ -535,10 +658,30 @@ s.streamMu.Unlock()
 if !ok {
 return
 }
+s.mgr.releaseStreamQuota(s.userHash)
 st.closeUp()
 st.closeConn()
 if sendRst {
 _ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: streamID})
+}
+}
+
+func (s *Session) closeStreamObj(st *egressStream, sendRst bool) {
+s.streamMu.Lock()
+cur, ok := s.streams[st.id]
+removed := ok && cur == st
+if removed {
+delete(s.streams, st.id)
+}
+s.streamMu.Unlock()
+
+if removed {
+s.mgr.releaseStreamQuota(s.userHash)
+}
+st.closeUp()
+st.closeConn()
+if removed && sendRst {
+_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: st.id})
 }
 }
 
@@ -564,6 +707,7 @@ delete(s.streams, id)
 s.streamMu.Unlock()
 
 for _, st := range all {
+s.mgr.releaseStreamQuota(s.userHash)
 st.closeUp()
 st.closeConn()
 }

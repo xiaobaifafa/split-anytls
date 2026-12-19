@@ -1,73 +1,133 @@
 package session
 
 import (
-	"errors"
-	"sync"
+"errors"
+"sync"
 
-	"github.com/xiaobaifafa/split-anytls/protocol"
+"github.com/xiaobaifafa/split-anytls/protocol"
 )
 
-// DownlinkRingBuffer 按字节上限约束每会话内存，支撑无感换链与切网续传
+var ErrRingBufFull = errors.New("session: downlink ring buffer full")
+
+// DownlinkRingBuffer 按字节上限约束每会话下行缓冲，支持无感换链与严格序号边界校验
 type DownlinkRingBuffer struct {
-	mu          sync.Mutex
-	maxBytes    int
-	curBytes    int
-	nextSeq     uint32
-	frames      []*protocol.Frame
+mu           sync.Mutex
+maxBytes     int
+curBytes     int
+nextSeq      uint32
+lastAssigned uint32
+hasAssigned  bool
+lastAcked    uint32
+hasAcked     bool
+items        []*protocol.Frame
 }
 
 func NewDownlinkRingBuffer(maxBytes int) *DownlinkRingBuffer {
-	return &DownlinkRingBuffer{
-		maxBytes: maxBytes, // 建议单会话 512KB - 1MB
-		nextSeq:  1,
-	}
+if maxBytes <= 0 {
+maxBytes = 1024 * 1024
+}
+return &DownlinkRingBuffer{
+maxBytes: maxBytes,
+nextSeq:  1,
+}
 }
 
-func (rb *DownlinkRingBuffer) Append(f *protocol.Frame) (uint32, error) {
-	rb.mu.Lock()
-	defer rb.mu.Unlock()
-
-	frameSize := len(f.Payload) + protocol.FrameHeaderSize
-	if rb.curBytes+frameSize > rb.maxBytes {
-		return 0, errors.New("downlink buffer overflow: client stalled")
-	}
-	f.Seq = rb.nextSeq
-	rb.nextSeq++
-	rb.frames = append(rb.frames, f)
-	rb.curBytes += frameSize
-	return f.Seq, nil
+func seqAfter(a, b uint32) bool {
+return a != b && int32(a-b) > 0
 }
 
-// Ack 收到客户端经上行发来的 LastAckSeq 后释放已确认内存
-func (rb *DownlinkRingBuffer) Ack(lastAckSeq uint32) {
-	rb.mu.Lock()
-	defer rb.mu.Unlock()
-
-	cut := 0
-	for cut < len(rb.frames) && seqLessOrEqual(rb.frames[cut].Seq, lastAckSeq) {
-		rb.curBytes -= len(rb.frames[cut].Payload) + protocol.FrameHeaderSize
-		cut++
-	}
-	if cut > 0 {
-		rb.frames = rb.frames[cut:]
-	}
+func frameMemSize(f *protocol.Frame) int {
+return protocol.FrameHeaderSize + len(f.Payload) + 64
 }
 
-// ReplayFrom 新下行连接绑定后，拉取所有未确认帧顺序重放
-func (rb *DownlinkRingBuffer) ReplayFrom(lastAckSeq uint32) []*protocol.Frame {
-	rb.mu.Lock()
-	defer rb.mu.Unlock()
+func (r *DownlinkRingBuffer) Append(f *protocol.Frame) (uint32, error) {
+r.mu.Lock()
+defer r.mu.Unlock()
 
-	var out []*protocol.Frame
-	for _, f := range rb.frames {
-		if !seqLessOrEqual(f.Seq, lastAckSeq) {
-			out = append(out, f)
-		}
-	}
-	return out
+sz := frameMemSize(f)
+if r.curBytes+sz > r.maxBytes {
+return 0, ErrRingBufFull
 }
 
-// RFC 1982 序号安全比较，防止 uint32 回绕 bug
-func seqLessOrEqual(a, b uint32) bool {
-	return a == b || int32(a-b) < 0
+seq := r.nextSeq
+r.nextSeq++
+if r.nextSeq == 0 {
+r.nextSeq = 1
+}
+
+f.Seq = seq
+r.lastAssigned = seq
+r.hasAssigned = true
+r.items = append(r.items, f)
+r.curBytes += sz
+return seq, nil
+}
+
+// Ack 校验序号上界与单调性后释放已确认帧，忽略越界或过期的异常 ACK
+func (r *DownlinkRingBuffer) Ack(ackSeq uint32) {
+_ = r.AckAndClamp(ackSeq)
+}
+
+// AckAndClamp 校验并推进确认序号，返回安全对齐后的下行发送游标
+func (r *DownlinkRingBuffer) AckAndClamp(ackSeq uint32) uint32 {
+r.mu.Lock()
+defer r.mu.Unlock()
+
+if !r.hasAssigned {
+return 0
+}
+if ackSeq == 0 {
+if r.hasAcked {
+return r.lastAcked
+}
+return 0
+}
+// 拒绝超过当前已分配序号的未来 ACK，防止清空未确认下行缓存
+if seqAfter(ackSeq, r.lastAssigned) {
+if r.hasAcked {
+return r.lastAcked
+}
+return 0
+}
+// 忽略已确认或乱序旧 ACK
+if r.hasAcked && !seqAfter(ackSeq, r.lastAcked) {
+return r.lastAcked
+}
+// 拒绝回绕伪造的早于队首的异常 ACK
+if !r.hasAcked && len(r.items) > 0 && seqAfter(r.items[0].Seq, ackSeq) {
+return 0
+}
+
+i := 0
+for i < len(r.items) && !seqAfter(r.items[i].Seq, ackSeq) {
+r.curBytes -= frameMemSize(r.items[i])
+r.items[i] = nil
+i++
+}
+if i > 0 {
+r.items = r.items[i:]
+if r.curBytes < 0 {
+r.curBytes = 0
+}
+}
+
+r.lastAcked = ackSeq
+r.hasAcked = true
+return ackSeq
+}
+
+func (r *DownlinkRingBuffer) ReplayFrom(afterSeq uint32) []*protocol.Frame {
+r.mu.Lock()
+defer r.mu.Unlock()
+
+if len(r.items) == 0 {
+return nil
+}
+out := make([]*protocol.Frame, 0, len(r.items))
+for _, f := range r.items {
+if afterSeq == 0 || seqAfter(f.Seq, afterSeq) {
+out = append(out, f)
+}
+}
+return out
 }

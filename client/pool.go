@@ -15,6 +15,8 @@ import (
 "github.com/xiaobaifafa/split-anytls/session"
 )
 
+var errModeSwitched = errors.New("client: peer mode switched during duplex wait")
+
 type PeerEndpoint struct {
 ID         PeerID
 Addr       string
@@ -45,8 +47,10 @@ peers map[PeerID]*peerChannel
 streamMu sync.RWMutex
 streams  map[uint32]*ClientStream
 
-ctx    context.Context
-cancel context.CancelFunc
+ctx       context.Context
+cancel    context.CancelFunc
+closeOnce sync.Once
+wg        sync.WaitGroup
 }
 
 type peerChannel struct {
@@ -54,18 +58,24 @@ ep           PeerEndpoint
 client       *SplitClient
 lastRecvSeq  atomic.Uint32
 lastAckedSeq atomic.Uint32
+nextGen      atomic.Uint64
 
 connMu     sync.Mutex
-activeConn net.Conn // 当前主连接（RoleDown 或 RoleDuplex）
-activeRole uint8    // 当前主连接角色
+closed     bool
+activeConn net.Conn
+activeRole uint8
+activeGen  uint64
 
-upMu      sync.Mutex
-upConn    net.Conn // 双活分离模式下的独立 RoleUp 连接
-upShaper  *protocol.Shaper
-upBytes   int64
-upCreated time.Time
-
-duplexReady chan struct{}
+upMu         sync.Mutex
+upClosed     bool
+upConn       net.Conn
+upShaper     *protocol.Shaper
+upBytes      int64
+upCreated    time.Time
+upIsDuplex   bool
+upDraining   bool
+upGen        uint64
+duplexWaitCh chan struct{}
 }
 
 func NewSplitClient(cfg ClientConfig) (*SplitClient, error) {
@@ -111,18 +121,20 @@ cancel:    cancel,
 }
 
 if cfg.PeerA.Addr != "" {
-c.peers[PeerA] = &peerChannel{ep: cfg.PeerA, client: c, duplexReady: make(chan struct{}, 1)}
+c.peers[PeerA] = &peerChannel{ep: cfg.PeerA, client: c, duplexWaitCh: make(chan struct{})}
+c.wg.Add(1)
 go c.downlinkLoop(c.peers[PeerA])
 }
 if cfg.PeerB.Addr != "" {
-c.peers[PeerB] = &peerChannel{ep: cfg.PeerB, client: c, duplexReady: make(chan struct{}, 1)}
+c.peers[PeerB] = &peerChannel{ep: cfg.PeerB, client: c, duplexWaitCh: make(chan struct{})}
+c.wg.Add(1)
 go c.downlinkLoop(c.peers[PeerB])
 }
+c.wg.Add(1)
 go c.ackFlushLoop()
 return c, nil
 }
 
-// IsDuplexMode 返回当前客户端是否处于单机 RoleDuplex 兜底降级状态
 func (c *SplitClient) IsDuplexMode() bool {
 return c.sched.IsSinglePeer(PeerA) || c.sched.IsSinglePeer(PeerB)
 }
@@ -132,7 +144,6 @@ changed := c.sched.SetPeerAlive(id, alive)
 if !changed {
 return
 }
-// 节点上下线触发模式切换（Split <-> Duplex）：优雅刷新另一节点的连接角色
 otherID := PeerB
 if id == PeerB {
 otherID = PeerA
@@ -142,25 +153,43 @@ other.triggerRoleRefresh()
 }
 }
 
+func (p *peerChannel) hasActiveDuplex(conn net.Conn, gen uint64) bool {
+p.upMu.Lock()
+ok := p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining && !p.upClosed
+p.upMu.Unlock()
+return ok
+}
+
+func (p *peerChannel) drainDuplexConn(conn net.Conn, gen uint64) {
+p.upMu.Lock()
+if p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining {
+p.upDraining = true
+_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+_ = protocol.WriteFrame(conn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
+p.upConn = nil
+p.upShaper = nil
+p.upIsDuplex = false
+}
+p.upMu.Unlock()
+}
+
 func (p *peerChannel) triggerRoleRefresh() {
 wantRole := protocol.RoleDown
 if p.client.sched.IsSinglePeer(p.ep.ID) {
 wantRole = protocol.RoleDuplex
 }
+
 p.connMu.Lock()
 curConn := p.activeConn
 curRole := p.activeRole
+curGen := p.activeGen
 p.connMu.Unlock()
 
 if curConn == nil || curRole == wantRole {
 return
 }
-
-// 若正在退出 RoleDuplex，先发 Drain 通知对端平滑结束读循环
 if curRole == protocol.RoleDuplex {
-p.upMu.Lock()
-_ = protocol.WriteFrame(curConn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
-p.upMu.Unlock()
+p.drainDuplexConn(curConn, curGen)
 }
 _ = curConn.Close()
 }
@@ -192,9 +221,10 @@ _ = conn.SetWriteDeadline(time.Time{})
 return conn, nil
 }
 
-// downlinkLoop 维护到指定 Peer 的下行连接（双活走 RoleDown，单机兜底自动切 RoleDuplex）
 func (c *SplitClient) downlinkLoop(p *peerChannel) {
+defer c.wg.Done()
 backoff := 150 * time.Millisecond
+
 for {
 if c.ctx.Err() != nil {
 return
@@ -207,6 +237,9 @@ role = protocol.RoleDuplex
 lastSeq := p.lastRecvSeq.Load()
 conn, err := c.dialTLS(p.ep, role, lastSeq)
 if err != nil {
+if c.ctx.Err() != nil {
+return
+}
 c.setPeerAlive(p.ep.ID, false)
 select {
 case <-c.ctx.Done():
@@ -220,27 +253,46 @@ continue
 }
 
 backoff = 150 * time.Millisecond
+gen := p.nextGen.Add(1)
 
-// 切入 RoleDuplex 时清理旧独立 RoleUp 连接并挂载双工写入句柄
+// 在锁内原子检查 closed，防止 Close() 并发漏关新建连接导致 45s 卡死
 p.connMu.Lock()
+if p.closed || c.ctx.Err() != nil {
+p.connMu.Unlock()
+_ = conn.Close()
+return
+}
 p.activeConn = conn
 p.activeRole = role
+p.activeGen = gen
 p.connMu.Unlock()
 
 if role == protocol.RoleDuplex {
+var oldUp net.Conn
 p.upMu.Lock()
-if p.upConn != nil {
-_ = protocol.WriteFrame(p.upConn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
-_ = p.upConn.Close()
+if p.upClosed || c.ctx.Err() != nil {
+p.upMu.Unlock()
+_ = conn.Close()
+return
+}
+if p.upConn != nil && !p.upIsDuplex {
+oldUp = p.upConn
+_ = oldUp.SetWriteDeadline(time.Now().Add(2 * time.Second))
+_ = protocol.WriteFrame(oldUp, &protocol.Frame{Cmd: protocol.CmdDrainConn})
 }
 p.upConn = conn
 p.upShaper = protocol.NewShaper(c.cfg.Padding)
 p.upBytes = 0
 p.upCreated = time.Now()
+p.upIsDuplex = true
+p.upDraining = false
+p.upGen = gen
+close(p.duplexWaitCh)
+p.duplexWaitCh = make(chan struct{})
 p.upMu.Unlock()
-select {
-case p.duplexReady <- struct{}{}:
-default:
+
+if oldUp != nil {
+_ = oldUp.Close()
 }
 }
 
@@ -270,23 +322,27 @@ recvBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 c.dispatchDownlinkFrame(f)
 
 if unackedCount >= 8 {
+if role != protocol.RoleDuplex || p.hasActiveDuplex(conn, gen) {
 c.sendAckForPeer(p)
+}
 unackedCount = 0
 }
 
 if recvBytes >= c.cfg.DownRotateBytes || time.Since(connStart) >= c.cfg.DownRotateDuration {
-c.sendAckForPeer(p)
 if role == protocol.RoleDuplex {
-p.upMu.Lock()
-_ = protocol.WriteFrame(conn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
-p.upMu.Unlock()
+if p.hasActiveDuplex(conn, gen) {
+c.sendAckForPeer(p)
+}
+p.drainDuplexConn(conn, gen)
+} else {
+c.sendAckForPeer(p)
 }
 break
 }
 }
 
 p.connMu.Lock()
-if p.activeConn == conn {
+if p.activeConn == conn && p.activeGen == gen {
 p.activeConn = nil
 p.activeRole = 0
 }
@@ -294,8 +350,11 @@ p.connMu.Unlock()
 
 if role == protocol.RoleDuplex {
 p.upMu.Lock()
-if p.upConn == conn {
+if p.upConn == conn && p.upGen == gen {
 p.upConn = nil
+p.upShaper = nil
+p.upIsDuplex = false
+p.upDraining = false
 }
 p.upMu.Unlock()
 }
@@ -325,39 +384,124 @@ st.closeRemote(io.ErrUnexpectedEOF)
 }
 }
 
-func (c *SplitClient) sendUplink(uplinkID PeerID, f *protocol.Frame, noSplit bool) error {
+func (c *SplitClient) sendUplink(uplinkID PeerID, f *protocol.Frame, noSplit bool) (bool, error) {
 p, ok := c.peers[uplinkID]
 if !ok {
-return errors.New("client: uplink peer not configured")
+return false, errors.New("client: uplink peer not configured")
 }
 
-// 单机 RoleDuplex 模式下直接复用主双工连接写入，不再另开 RoleUp 连接
+if c.sched.IsSinglePeer(uplinkID) {
+attempted, err := c.sendOnDuplex(p, f, noSplit)
+if !errors.Is(err, errModeSwitched) {
+return attempted, err
+}
+}
+
+for attempt := 0; attempt < 2; attempt++ {
+if c.ctx.Err() != nil {
+return false, c.ctx.Err()
+}
 if c.sched.IsSinglePeer(uplinkID) {
 return c.sendOnDuplex(p, f, noSplit)
 }
 
 p.upMu.Lock()
-defer p.upMu.Unlock()
+if p.upClosed {
+p.upMu.Unlock()
+return false, net.ErrClosed
+}
+if p.upDraining {
+p.upMu.Unlock()
+time.Sleep(15 * time.Millisecond)
+continue
+}
 
-for attempt := 0; attempt < 2; attempt++ {
-if p.upConn != nil && (p.upBytes >= c.cfg.UpRotateBytes || time.Since(p.upCreated) >= c.cfg.DownRotateDuration) {
+if p.upConn != nil && !p.upIsDuplex && (p.upBytes >= c.cfg.UpRotateBytes || time.Since(p.upCreated) >= c.cfg.DownRotateDuration) {
+_ = p.upConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 _ = protocol.WriteFrame(p.upConn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
 _ = p.upConn.Close()
 p.upConn = nil
+p.upShaper = nil
 }
+
+dialed := false
 if p.upConn == nil {
+// 在锁外执行 TLS 拨号，避免阻塞 Close() 或同节点其它操作
+p.upMu.Unlock()
 conn, err := c.dialTLS(p.ep, protocol.RoleUp, 0)
 if err != nil {
+if c.ctx.Err() == nil {
 c.setPeerAlive(uplinkID, false)
-return err
 }
-c.setPeerAlive(uplinkID, true)
+return false, err
+}
+p.upMu.Lock()
+if p.upClosed || c.ctx.Err() != nil {
+p.upMu.Unlock()
+_ = conn.Close()
+return false, net.ErrClosed
+}
+if p.upConn != nil {
+p.upMu.Unlock()
+_ = conn.Close()
+continue
+}
 p.upConn = conn
 p.upShaper = protocol.NewShaper(c.cfg.Padding)
 p.upBytes = 0
 p.upCreated = time.Now()
+p.upIsDuplex = false
+p.upDraining = false
+dialed = true
 }
 
+_ = p.upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+var wErr error
+if noSplit {
+wErr = p.upShaper.WriteShapedPacket(p.upConn, f)
+} else {
+wErr = p.upShaper.WriteShaped(p.upConn, f)
+}
+if wErr != nil {
+_ = p.upConn.Close()
+p.upConn = nil
+p.upShaper = nil
+p.upIsDuplex = false
+p.upDraining = false
+p.upMu.Unlock()
+continue
+}
+p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
+p.upMu.Unlock()
+
+if dialed {
+c.setPeerAlive(uplinkID, true)
+}
+return true, nil
+}
+
+if c.ctx.Err() == nil {
+c.setPeerAlive(uplinkID, false)
+}
+return true, errors.New("client: uplink write failed after retry")
+}
+
+func (c *SplitClient) sendOnDuplex(p *peerChannel, f *protocol.Frame, noSplit bool) (bool, error) {
+deadline := time.Now().Add(3 * time.Second)
+for {
+if c.ctx.Err() != nil {
+return false, c.ctx.Err()
+}
+if !c.sched.IsSinglePeer(p.ep.ID) {
+return false, errModeSwitched
+}
+
+p.upMu.Lock()
+if p.upClosed {
+p.upMu.Unlock()
+return false, net.ErrClosed
+}
+if p.upConn != nil && p.upIsDuplex && !p.upDraining && p.upShaper != nil {
 _ = p.upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 var err error
 if noSplit {
@@ -365,61 +509,49 @@ err = p.upShaper.WriteShapedPacket(p.upConn, f)
 } else {
 err = p.upShaper.WriteShaped(p.upConn, f)
 }
-if err != nil {
-_ = p.upConn.Close()
-p.upConn = nil
-continue
-}
-p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
-return nil
-}
-c.setPeerAlive(uplinkID, false)
-return errors.New("client: uplink write failed after retry")
-}
-
-func (c *SplitClient) sendOnDuplex(p *peerChannel, f *protocol.Frame, noSplit bool) error {
-deadline := time.Now().Add(3 * time.Second)
-for {
-p.connMu.Lock()
-isDuplex := p.activeRole == protocol.RoleDuplex && p.activeConn != nil
-p.connMu.Unlock()
-
-if isDuplex {
-p.upMu.Lock()
-conn := p.upConn
-shaper := p.upShaper
-if conn != nil && shaper != nil {
-_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-var err error
-if noSplit {
-err = shaper.WriteShapedPacket(conn, f)
-} else {
-err = shaper.WriteShaped(conn, f)
-}
 if err == nil {
 p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 p.upMu.Unlock()
-return nil
+return true, nil
 }
-_ = conn.Close()
+_ = p.upConn.Close()
 p.upConn = nil
-}
+p.upShaper = nil
+p.upIsDuplex = false
+p.upDraining = false
+waitCh := p.duplexWaitCh
 p.upMu.Unlock()
-}
 
-if time.Now().After(deadline) || !c.sched.IsAlive(p.ep.ID) {
-return errors.New("client: duplex connection unavailable")
+if time.Now().After(deadline) {
+return true, err
 }
 select {
 case <-c.ctx.Done():
-return c.ctx.Err()
-case <-p.duplexReady:
+return true, c.ctx.Err()
+case <-waitCh:
+case <-time.After(30 * time.Millisecond):
+}
+continue
+}
+waitCh := p.duplexWaitCh
+p.upMu.Unlock()
+
+if time.Now().After(deadline) || !c.sched.IsAlive(p.ep.ID) {
+return false, errors.New("client: duplex connection unavailable")
+}
+select {
+case <-c.ctx.Done():
+return false, c.ctx.Err()
+case <-waitCh:
 case <-time.After(30 * time.Millisecond):
 }
 }
 }
 
 func (c *SplitClient) sendAckForPeer(egress *peerChannel) {
+if c.ctx.Err() != nil {
+return
+}
 seq := egress.lastRecvSeq.Load()
 if seq == 0 || seq == egress.lastAckedSeq.Load() {
 return
@@ -432,7 +564,7 @@ if _, exists := c.peers[uplinkID]; !exists || !c.sched.IsAlive(uplinkID) {
 uplinkID = egress.ep.ID
 }
 
-err := c.sendUplink(uplinkID, &protocol.Frame{
+_, err := c.sendUplink(uplinkID, &protocol.Frame{
 Cmd:        protocol.CmdAckSeq,
 TargetPeer: uint8(egress.ep.ID),
 Payload:    session.EncodeUint32(seq),
@@ -443,6 +575,7 @@ egress.lastAckedSeq.Store(seq)
 }
 
 func (c *SplitClient) ackFlushLoop() {
+defer c.wg.Done()
 ticker := time.NewTicker(200 * time.Millisecond)
 defer ticker.Stop()
 for {
@@ -457,8 +590,10 @@ return
 }
 }
 
-// DialStream 依据协议类型与节点存活状态选路（TCP 主域粘性 / UDP 目标强粘性 / 单机自动降级重试）
 func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string, port uint16) (*ClientStream, PeerID, PeerID, error) {
+if c.ctx.Err() != nil {
+return nil, 0, 0, net.ErrClosed
+}
 addrBytes, err := (protocol.TargetAddr{
 NetType: netType,
 Host:    host,
@@ -490,10 +625,14 @@ doneCh:  make(chan struct{}),
 }
 
 c.streamMu.Lock()
+if c.ctx.Err() != nil {
+c.streamMu.Unlock()
+return nil, 0, 0, net.ErrClosed
+}
 c.streams[id] = st
 c.streamMu.Unlock()
 
-err = c.sendUplink(uplink, &protocol.Frame{
+_, err = c.sendUplink(uplink, &protocol.Frame{
 Cmd:        protocol.CmdOpenStream,
 TargetPeer: uint8(egress),
 StreamID:   id,
@@ -505,7 +644,6 @@ return st, uplink, egress, nil
 
 c.removeStream(id)
 lastErr = err
-// 上行拨号失败后若另一节点存活，立即进入第 2 次循环自动切换至存活节点 RoleDuplex
 if !c.IsDuplexMode() {
 break
 }
@@ -520,20 +658,49 @@ c.streamMu.Unlock()
 }
 
 func (c *SplitClient) Close() {
+c.closeOnce.Do(func() {
 c.cancel()
+
+c.streamMu.Lock()
+allStreams := make([]*ClientStream, 0, len(c.streams))
+for id, st := range c.streams {
+allStreams = append(allStreams, st)
+delete(c.streams, id)
+}
+c.streamMu.Unlock()
+
+for _, st := range allStreams {
+st.closeRemote(net.ErrClosed)
+}
+
 for _, p := range c.peers {
 p.connMu.Lock()
-if p.activeConn != nil {
-_ = p.activeConn.Close()
-}
+p.closed = true
+ac := p.activeConn
+p.activeConn = nil
+p.activeRole = 0
 p.connMu.Unlock()
+if ac != nil {
+_ = ac.Close()
+}
 
 p.upMu.Lock()
-if p.upConn != nil {
-_ = p.upConn.Close()
-}
+p.upClosed = true
+uc := p.upConn
+p.upConn = nil
+p.upShaper = nil
+p.upIsDuplex = false
+p.upDraining = false
+close(p.duplexWaitCh)
+p.duplexWaitCh = make(chan struct{})
 p.upMu.Unlock()
+if uc != nil && uc != ac {
+_ = uc.Close()
 }
+}
+
+c.wg.Wait()
+})
 }
 
 type ClientStream struct {
@@ -544,13 +711,16 @@ uplink  PeerID
 egress  PeerID
 sendWin *session.SendWindow
 
+readMu  sync.Mutex
 readCh  chan []byte
 pending []byte
 doneCh  chan struct{}
 
-errMu     sync.Mutex
-remoteErr error
-closeOnce sync.Once
+errMu        sync.Mutex
+remoteErr    error
+remoteClosed atomic.Bool
+closeOnce    sync.Once
+finOnce      sync.Once
 }
 
 func (s *ClientStream) deliver(data []byte) {
@@ -562,6 +732,7 @@ case <-s.doneCh:
 
 func (s *ClientStream) closeRemote(err error) {
 s.closeOnce.Do(func() {
+s.remoteClosed.Store(true)
 s.errMu.Lock()
 s.remoteErr = err
 s.errMu.Unlock()
@@ -572,6 +743,9 @@ s.client.removeStream(s.id)
 }
 
 func (s *ClientStream) Read(p []byte) (int, error) {
+s.readMu.Lock()
+defer s.readMu.Unlock()
+
 if len(s.pending) > 0 {
 n := copy(p, s.pending)
 s.pending = s.pending[n:]
@@ -596,6 +770,13 @@ s.pending = chunk[n:]
 }
 return n, nil
 case <-s.doneCh:
+return s.drainOrErr(p)
+case <-s.client.ctx.Done():
+return s.drainOrErr(p)
+}
+}
+
+func (s *ClientStream) drainOrErr(p []byte) (int, error) {
 select {
 case chunk := <-s.readCh:
 n := copy(p, chunk)
@@ -607,16 +788,17 @@ default:
 s.errMu.Lock()
 err := s.remoteErr
 s.errMu.Unlock()
-if err == nil {
-return 0, io.EOF
-}
+if err != nil {
 return 0, err
 }
+if s.client.ctx.Err() != nil {
+return 0, net.ErrClosed
+}
+return 0, io.EOF
 }
 }
 
 func (s *ClientStream) Write(p []byte) (int, error) {
-// UDP 整包发送，严禁拆分数据报边界
 if s.netType == protocol.NetUDP {
 if len(p) > protocol.MaxPayloadSize {
 return 0, errors.New("client: udp datagram exceeds MaxPayloadSize")
@@ -626,13 +808,16 @@ return 0, err
 }
 payload := make([]byte, len(p))
 copy(payload, p)
-err := s.client.sendUplink(s.uplink, &protocol.Frame{
+attempted, err := s.client.sendUplink(s.uplink, &protocol.Frame{
 Cmd:        protocol.CmdData,
 TargetPeer: uint8(s.egress),
 StreamID:   s.id,
 Payload:    payload,
 }, true)
 if err != nil {
+if !attempted {
+s.sendWin.Add(uint32(len(p)))
+}
 return 0, err
 }
 return len(p), nil
@@ -650,13 +835,16 @@ return written, err
 payload := make([]byte, len(chunk))
 copy(payload, chunk)
 
-err := s.client.sendUplink(s.uplink, &protocol.Frame{
+attempted, err := s.client.sendUplink(s.uplink, &protocol.Frame{
 Cmd:        protocol.CmdData,
 TargetPeer: uint8(s.egress),
 StreamID:   s.id,
 Payload:    payload,
 }, false)
 if err != nil {
+if !attempted {
+s.sendWin.Add(uint32(len(chunk)))
+}
 return written, err
 }
 written += len(chunk)
@@ -665,21 +853,26 @@ p = p[len(chunk):]
 return written, nil
 }
 
-// CloseWrite 仅发送 CmdFin 执行 TCP 半关闭，仍允许继续读取对端返回的响应数据
 func (s *ClientStream) CloseWrite() error {
-return s.client.sendUplink(s.uplink, &protocol.Frame{
+var err error
+s.finOnce.Do(func() {
+_, err = s.client.sendUplink(s.uplink, &protocol.Frame{
 Cmd:        protocol.CmdFin,
+TargetPeer: uint8(s.egress),
+StreamID:   s.id,
+}, true)
+})
+return err
+}
+
+func (s *ClientStream) Close() error {
+if !s.remoteClosed.Load() {
+_, _ = s.client.sendUplink(s.uplink, &protocol.Frame{
+Cmd:        protocol.CmdRst,
 TargetPeer: uint8(s.egress),
 StreamID:   s.id,
 }, true)
 }
-
-func (s *ClientStream) Close() error {
-_ = s.client.sendUplink(s.uplink, &protocol.Frame{
-Cmd:        protocol.CmdFin,
-TargetPeer: uint8(s.egress),
-StreamID:   s.id,
-}, true)
 s.closeRemote(io.EOF)
 return nil
 }

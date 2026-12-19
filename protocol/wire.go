@@ -1,148 +1,230 @@
 package protocol
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/binary"
-	"errors"
-	"io"
-	"time"
+"crypto/hmac"
+"crypto/sha256"
+"encoding/binary"
+"errors"
+"io"
+"sync"
+"time"
 )
 
 const (
-	VersionV1       = 0x01
-	AuthHeaderSize  = 80
-	FrameHeaderSize = 14
-	MaxPayloadSize  = 32768
-	MaxTimeSkewSec  = 60
+VersionV1       uint8 = 0x01
+AuthHeaderSize        = 80
+FrameHeaderSize       = 14
+MaxPayloadSize        = 32768
+MaxPadSize            = 4096
 
-	RoleUp     uint8 = 0x01
-	RoleDown   uint8 = 0x02
-	RoleDuplex uint8 = 0x03
+RoleUp     uint8 = 0x01
+RoleDown   uint8 = 0x02
+RoleDuplex uint8 = 0x03
 
-	CmdOpenStream   uint8 = 0x01
-	CmdData         uint8 = 0x02
-	CmdFin          uint8 = 0x03
-	CmdRst          uint8 = 0x04
-	CmdWindowUpdate uint8 = 0x05
-	CmdAckSeq       uint8 = 0x06
-	CmdPaddingSync  uint8 = 0x07
-	CmdDrainConn    uint8 = 0x08
+PeerLocal uint8 = 0x00
+PeerA     uint8 = 0x01
+PeerB     uint8 = 0x02
+
+CmdOpenStream   uint8 = 0x01
+CmdData         uint8 = 0x02
+CmdFin          uint8 = 0x03
+CmdRst          uint8 = 0x04
+CmdWindowUpdate uint8 = 0x05
+CmdAckSeq       uint8 = 0x06
+CmdPaddingSync  uint8 = 0x07
+CmdDrainConn    uint8 = 0x08
+
+FlagEnablePadding  uint16 = 1 << 0
+FlagRequestPadSync uint16 = 1 << 1
 )
 
+var (
+ErrInvalidAuthLen    = errors.New("protocol: invalid auth header length")
+ErrUnsupportedVer    = errors.New("protocol: unsupported protocol version")
+ErrInvalidRole       = errors.New("protocol: invalid connection role")
+ErrTimestampSkew     = errors.New("protocol: timestamp skew exceeds 60s")
+ErrInvalidAuth       = errors.New("protocol: authentication failed")
+ErrReplayDetected    = errors.New("protocol: replayed nonce detected")
+ErrPayloadTooLarge   = errors.New("protocol: payload exceeds limit")
+ErrPadTooLarge       = errors.New("protocol: padding exceeds limit")
+ErrInvalidCmd        = errors.New("protocol: unknown frame command")
+ErrInvalidTargetPeer = errors.New("protocol: invalid target peer")
+)
+
+var discardPadPool = sync.Pool{
+New: func() any {
+b := make([]byte, MaxPadSize)
+return &b
+},
+}
+
 type AuthHeader struct {
-	UserHash   [16]byte
-	Timestamp  int64
-	Nonce      [16]byte
-	SessionID  [16]byte
-	Role       uint8
-	Version    uint8
-	Flags      uint16
-	LastAckSeq uint32
-	AuthTag    [16]byte
+UserHash   [16]byte
+Timestamp  int64
+Nonce      [16]byte
+SessionID  [16]byte
+Role       uint8
+Version    uint8
+Flags      uint16
+LastAckSeq uint32
+AuthTag    [16]byte
 }
 
 func (h *AuthHeader) Encode(psk []byte) [AuthHeaderSize]byte {
-	var buf [AuthHeaderSize]byte
-	copy(buf[0:16], h.UserHash[:])
-	binary.BigEndian.PutUint64(buf[16:24], uint64(h.Timestamp))
-	copy(buf[24:40], h.Nonce[:])
-	copy(buf[40:56], h.SessionID[:])
-	buf[56] = h.Role
-	buf[57] = h.Version
-	binary.BigEndian.PutUint16(buf[58:60], h.Flags)
-	binary.BigEndian.PutUint32(buf[60:64], h.LastAckSeq)
+var buf [AuthHeaderSize]byte
+copy(buf[0:16], h.UserHash[:])
+binary.BigEndian.PutUint64(buf[16:24], uint64(h.Timestamp))
+copy(buf[24:40], h.Nonce[:])
+copy(buf[40:56], h.SessionID[:])
+buf[56] = h.Role
+buf[57] = h.Version
+binary.BigEndian.PutUint16(buf[58:60], h.Flags)
+binary.BigEndian.PutUint32(buf[60:64], h.LastAckSeq)
 
-	mac := hmac.New(sha256.New, psk)
-	mac.Write(buf[0:64])
-	copy(buf[64:80], mac.Sum(nil)[:16])
-	return buf
+mac := hmac.New(sha256.New, psk)
+mac.Write(buf[0:64])
+copy(buf[64:80], mac.Sum(nil)[:16])
+copy(h.AuthTag[:], buf[64:80])
+return buf
 }
 
-func DecodeAndVerifyAuth(raw []byte, lookupPSK func([16]byte) ([]byte, bool), checkReplay func([16]byte) bool) (*AuthHeader, error) {
-	if len(raw) != AuthHeaderSize {
-		return nil, errors.New("invalid auth length")
-	}
-	if raw[57] != VersionV1 {
-		return nil, errors.New("unsupported version")
-	}
-	ts := int64(binary.BigEndian.Uint64(raw[16:24]))
-	now := time.Now().Unix()
-	if ts < now-MaxTimeSkewSec || ts > now+MaxTimeSkewSec {
-		return nil, errors.New("timestamp out of window")
-	}
+// DecodeAndVerifyAuth 兼容旧签名的鉴权入口
+func DecodeAndVerifyAuth(
+raw []byte,
+lookupPSK func([16]byte) ([]byte, bool),
+checkReplay func([16]byte) bool,
+) (*AuthHeader, error) {
+var scoped func([16]byte, [16]byte) bool
+if checkReplay != nil {
+scoped = func(_ [16]byte, nonce [16]byte) bool {
+return checkReplay(nonce)
+}
+}
+return DecodeAndVerifyAuthScoped(raw, lookupPSK, scoped)
+}
 
-	var userHash [16]byte
-	copy(userHash[:], raw[0:16])
-	psk, ok := lookupPSK(userHash)
-	if !ok {
-		return nil, errors.New("unknown user")
-	}
+// DecodeAndVerifyAuthScoped 完整校验版本、角色、时间窗、HMAC 与按用户隔离的防重放表
+func DecodeAndVerifyAuthScoped(
+raw []byte,
+lookupPSK func([16]byte) ([]byte, bool),
+checkReplay func(userHash, nonce [16]byte) bool,
+) (*AuthHeader, error) {
+if len(raw) != AuthHeaderSize {
+return nil, ErrInvalidAuthLen
+}
+if raw[57] != VersionV1 {
+return nil, ErrUnsupportedVer
+}
+role := raw[56]
+if role != RoleUp && role != RoleDown && role != RoleDuplex {
+return nil, ErrInvalidRole
+}
 
-	mac := hmac.New(sha256.New, psk)
-	mac.Write(raw[0:64])
-	expected := mac.Sum(nil)[:16]
-	if !hmac.Equal(expected, raw[64:80]) {
-		return nil, errors.New("invalid auth tag")
-	}
+ts := int64(binary.BigEndian.Uint64(raw[16:24]))
+now := time.Now().Unix()
+if now-ts > 60 || ts-now > 60 {
+return nil, ErrTimestampSkew
+}
 
-	var nonce [16]byte
-	copy(nonce[:], raw[24:40])
-	if !checkReplay(nonce) {
-		return nil, errors.New("replayed nonce")
-	}
+var userHash, nonce, sessionID, authTag [16]byte
+copy(userHash[:], raw[0:16])
+copy(nonce[:], raw[24:40])
+copy(sessionID[:], raw[40:56])
+copy(authTag[:], raw[64:80])
 
-	h := &AuthHeader{
-		UserHash:   userHash,
-		Timestamp:  ts,
-		Nonce:      nonce,
-		Role:       raw[56],
-		Version:    raw[57],
-		Flags:      binary.BigEndian.Uint16(raw[58:60]),
-		LastAckSeq: binary.BigEndian.Uint32(raw[60:64]),
-	}
-	copy(h.SessionID[:], raw[40:56])
-	copy(h.AuthTag[:], raw[64:80])
-	return h, nil
+if lookupPSK == nil {
+return nil, ErrInvalidAuth
+}
+psk, ok := lookupPSK(userHash)
+if !ok || len(psk) == 0 {
+return nil, ErrInvalidAuth
+}
+
+mac := hmac.New(sha256.New, psk)
+mac.Write(raw[0:64])
+expected := mac.Sum(nil)[:16]
+if !hmac.Equal(authTag[:], expected) {
+return nil, ErrInvalidAuth
+}
+
+// 严格在 HMAC 验证通过后再记录 Nonce，防止未鉴权攻击者污染防重放表
+if checkReplay != nil && !checkReplay(userHash, nonce) {
+return nil, ErrReplayDetected
+}
+
+return &AuthHeader{
+UserHash:   userHash,
+Timestamp:  ts,
+Nonce:      nonce,
+SessionID:  sessionID,
+Role:       role,
+Version:    raw[57],
+Flags:      binary.BigEndian.Uint16(raw[58:60]),
+LastAckSeq: binary.BigEndian.Uint32(raw[60:64]),
+AuthTag:    authTag,
+}, nil
 }
 
 type Frame struct {
-	Cmd        uint8
-	TargetPeer uint8
-	StreamID   uint32
-	Seq        uint32
-	Payload    []byte
-	PadLen     uint16
+Cmd        uint8
+TargetPeer uint8
+StreamID   uint32
+Seq        uint32
+Payload    []byte
+PadLen     uint16
 }
 
+// ReadFrame 解析并严格校验指令、目标节点、PayloadLen 与 PadLen 边界
 func ReadFrame(r io.Reader) (*Frame, error) {
-	var hdr [FrameHeaderSize]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
-	}
-	payloadLen := binary.BigEndian.Uint16(hdr[10:12])
-	padLen := binary.BigEndian.Uint16(hdr[12:14])
-	if payloadLen > MaxPayloadSize {
-		return nil, errors.New("payload exceeds limit")
-	}
+var hdr [FrameHeaderSize]byte
+if _, err := io.ReadFull(r, hdr[:]); err != nil {
+return nil, err
+}
 
-	f := &Frame{
-		Cmd:        hdr[0],
-		TargetPeer: hdr[1],
-		StreamID:   binary.BigEndian.Uint32(hdr[2:6]),
-		Seq:        binary.BigEndian.Uint32(hdr[6:10]),
-		PadLen:     padLen,
-	}
-	if payloadLen > 0 {
-		f.Payload = make([]byte, payloadLen)
-		if _, err := io.ReadFull(r, f.Payload); err != nil {
-			return nil, err
-		}
-	}
-	if padLen > 0 {
-		if _, err := io.CopyN(io.Discard, r, int64(padLen)); err != nil {
-			return nil, err
-		}
-	}
-	return f, nil
+cmd := hdr[0]
+if cmd < CmdOpenStream || cmd > CmdDrainConn {
+return nil, ErrInvalidCmd
+}
+targetPeer := hdr[1]
+if targetPeer > PeerB {
+return nil, ErrInvalidTargetPeer
+}
+
+streamID := binary.BigEndian.Uint32(hdr[2:6])
+seq := binary.BigEndian.Uint32(hdr[6:10])
+payloadLen := int(binary.BigEndian.Uint16(hdr[10:12]))
+padLen := int(binary.BigEndian.Uint16(hdr[12:14]))
+
+if payloadLen > MaxPayloadSize {
+return nil, ErrPayloadTooLarge
+}
+if padLen > MaxPadSize {
+return nil, ErrPadTooLarge
+}
+
+var payload []byte
+if payloadLen > 0 {
+payload = make([]byte, payloadLen)
+if _, err := io.ReadFull(r, payload); err != nil {
+return nil, err
+}
+}
+
+if padLen > 0 {
+padBufPtr := discardPadPool.Get().(*[]byte)
+_, err := io.ReadFull(r, (*padBufPtr)[:padLen])
+discardPadPool.Put(padBufPtr)
+if err != nil {
+return nil, err
+}
+}
+
+return &Frame{
+Cmd:        cmd,
+TargetPeer: targetPeer,
+StreamID:   streamID,
+Seq:        seq,
+Payload:    payload,
+PadLen:     uint16(padLen),
+}, nil
 }

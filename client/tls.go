@@ -20,7 +20,6 @@ FingerprintRandomized = "randomized"
 FingerprintGolang     = "golang"
 )
 
-// ResolveClientHelloID 将配置中的指纹名称映射为 uTLS ClientHello 模板
 func ResolveClientHelloID(fingerprint string) (utls.ClientHelloID, error) {
 switch strings.ToLower(strings.TrimSpace(fingerprint)) {
 case "", FingerprintChrome:
@@ -42,7 +41,6 @@ return utls.ClientHelloID{}, fmt.Errorf("client: unsupported tls fingerprint %q"
 }
 }
 
-// DialTLSWithFingerprint 使用指定浏览器指纹建立 TLS 连接
 func DialTLSWithFingerprint(ctx context.Context, addr, serverName, fingerprint string, insecure bool) (*utls.UConn, error) {
 helloID, err := ResolveClientHelloID(fingerprint)
 if err != nil {
@@ -77,7 +75,19 @@ if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
 handshakeDeadline = dl
 }
 _ = rawConn.SetDeadline(handshakeDeadline)
-if err := uConn.Handshake(); err != nil {
+
+stopCancel := context.AfterFunc(ctx, func() {
+_ = rawConn.Close()
+})
+err = uConn.Handshake()
+if !stopCancel() {
+_ = rawConn.Close()
+if ctx.Err() != nil {
+return nil, ctx.Err()
+}
+return nil, err
+}
+if err != nil {
 _ = rawConn.Close()
 return nil, err
 }

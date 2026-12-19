@@ -6,8 +6,11 @@
   "fallback": "unix:///run/nginx-fallback.sock",
   "mesh_listen": "10.77.0.1:19001",
   "mesh_remote": "10.77.0.2:19001",
+  "mesh_secret": "replace-with-shared-peer-mesh-hmac-secret",
   "admin_listen": "127.0.0.1:19090",
   "admin_token": "change-this-local-admin-secret",
+  "max_conns": 4096,
+  "max_pre_auth_conns": 512,
   "session_idle_sec": 90,
   "down_buf_bytes": 1048576,
   "padding": {

@@ -12,8 +12,6 @@ import (
 )
 
 const (
-MaxPadSize = 4096
-
 NetTCP uint8 = 0x01
 NetUDP uint8 = 0x02
 
@@ -22,10 +20,7 @@ AddrDomain uint8 = 0x03
 AddrIPv6   uint8 = 0x04
 )
 
-var (
-ErrPadTooLarge = errors.New("protocol: padding exceeds limit")
-ErrInvalidAddr = errors.New("protocol: invalid open-stream target payload")
-)
+var ErrInvalidAddr = errors.New("protocol: invalid open-stream target payload")
 
 var writeBufPool = sync.Pool{
 New: func() any {
@@ -34,11 +29,25 @@ return &b
 },
 }
 
-// WriteFrame 将帧头 + 载荷 + 清零填充拼装后单次写入，确保贴合 TLS 记录边界
+func writeFull(w io.Writer, buf []byte) error {
+for len(buf) > 0 {
+n, err := w.Write(buf)
+if err != nil {
+return err
+}
+if n <= 0 {
+return io.ErrShortWrite
+}
+buf = buf[n:]
+}
+return nil
+}
+
+// WriteFrame 拼装帧头 + 载荷 + 清零填充并保证完整写出，消除短写风险
 func WriteFrame(w io.Writer, f *Frame) error {
 payloadLen := len(f.Payload)
 if payloadLen > MaxPayloadSize {
-return errors.New("protocol: payload exceeds limit")
+return ErrPayloadTooLarge
 }
 if int(f.PadLen) > MaxPadSize {
 return ErrPadTooLarge
@@ -63,11 +72,9 @@ if f.PadLen > 0 {
 clear(buf[FrameHeaderSize+payloadLen : total])
 }
 
-_, err := w.Write(buf)
-return err
+return writeFull(w, buf)
 }
 
-// PaddingProfile 动态流量整形策略（支持通过 CmdPaddingSync 热下发 JSON）
 type PaddingProfile struct {
 Name            string `json:"name"`
 WindowPackets   int    `json:"window_packets"`
@@ -95,7 +102,22 @@ var p PaddingProfile
 if err := json.Unmarshal(raw, &p); err != nil {
 return PaddingProfile{}, err
 }
-if p.MaxPad > MaxPadSize {
+if p.WindowPackets < 0 {
+p.WindowPackets = 0
+} else if p.WindowPackets > 256 {
+p.WindowPackets = 256
+}
+if p.MaxSplit < 0 {
+p.MaxSplit = 0
+} else if p.MaxSplit > MaxPayloadSize {
+p.MaxSplit = MaxPayloadSize
+}
+if p.MinSplit < 0 || p.MinSplit > p.MaxSplit {
+p.MinSplit = p.MaxSplit
+}
+if p.MaxPad < 0 {
+p.MaxPad = 0
+} else if p.MaxPad > MaxPadSize {
 p.MaxPad = MaxPadSize
 }
 if p.MinPad < 0 || p.MinPad > p.MaxPad {
@@ -104,7 +126,6 @@ p.MinPad = 0
 return p, nil
 }
 
-// Shaper 基于策略对数据帧执行首窗随机分片与动态填充
 type Shaper struct {
 profile atomic.Value // PaddingProfile
 pktSeq  atomic.Uint64
@@ -120,7 +141,6 @@ func (s *Shaper) UpdateProfile(p PaddingProfile) {
 s.profile.Store(p)
 }
 
-// WriteShapedPacket 仅叠加动态随机填充、绝不拆片，用于保持 UDP 数据报边界完整
 func (s *Shaper) WriteShapedPacket(w io.Writer, f *Frame) error {
 p := s.profile.Load().(PaddingProfile)
 idx := int(s.pktSeq.Add(1))
@@ -134,7 +154,6 @@ out.PadLen = uint16(randRange(p.MinPad, p.MaxPad))
 return WriteFrame(w, &out)
 }
 
-// WriteShaped 对 CmdData 在首窗内动态填充；未分配 Seq 的上行 TCP 大帧同时做随机拆片
 func (s *Shaper) WriteShaped(w io.Writer, f *Frame) error {
 p := s.profile.Load().(PaddingProfile)
 idx := int(s.pktSeq.Add(1))
@@ -185,7 +204,6 @@ n = -n
 return minVal + n%(maxVal-minVal+1)
 }
 
-// TargetAddr CmdOpenStream 载荷的目标地址结构
 type TargetAddr struct {
 NetType uint8
 Host    string

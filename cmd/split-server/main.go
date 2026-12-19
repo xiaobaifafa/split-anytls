@@ -2,6 +2,7 @@ package main
 
 import (
 "context"
+"crypto/subtle"
 "crypto/tls"
 "encoding/json"
 "flag"
@@ -22,35 +23,45 @@ import (
 "github.com/xiaobaifafa/split-anytls/transport"
 )
 
+const (
+defaultMaxConns        = 4096
+defaultMaxPreAuthConns = 512
+maxAdminBodyBytes      = 4 << 20 // 4MB
+)
+
 type UserConfig struct {
 ID  string `json:"id"`
 PSK string `json:"psk"`
 }
 
 type ServerConfig struct {
-PeerID         uint8                   `json:"peer_id"`          // 1=PeerA, 2=PeerB
-Listen         string                  `json:"listen"`           // 例如 ":443"
-TLSCert        string                  `json:"tls_cert"`         // 证书路径
-TLSKey         string                  `json:"tls_key"`          // 私钥路径
-Fallback       string                  `json:"fallback"`         // "unix:///run/nginx-fallback.sock" 或 "tcp://127.0.0.1:8080"
-MeshListen     string                  `json:"mesh_listen"`      // WireGuard 内网监听，如 "10.77.0.1:19001"
-MeshRemote     string                  `json:"mesh_remote"`      // 对端 WireGuard 地址，如 "10.77.0.2:19001"
-AdminListen    string                  `json:"admin_listen"`     // 本地管理接口，如 "127.0.0.1:19090"
-AdminToken     string                  `json:"admin_token"`      // 本地管理接口鉴权令牌
-SessionIdleSec int                     `json:"session_idle_sec"` // 默认 90
-DownBufBytes   int                     `json:"down_buf_bytes"`   // 默认 1048576 (1MB)
-Padding        protocol.PaddingProfile `json:"padding"`
-Users          []UserConfig            `json:"users"`
+PeerID          uint8                   `json:"peer_id"`
+Listen          string                  `json:"listen"`
+TLSCert         string                  `json:"tls_cert"`
+TLSKey          string                  `json:"tls_key"`
+Fallback        string                  `json:"fallback"`
+MeshListen      string                  `json:"mesh_listen"`
+MeshRemote      string                  `json:"mesh_remote"`
+MeshSecret      string                  `json:"mesh_secret"`
+AdminListen     string                  `json:"admin_listen"`
+AdminToken      string                  `json:"admin_token"`
+MaxConns        int                     `json:"max_conns"`
+MaxPreAuthConns int                     `json:"max_pre_auth_conns"`
+SessionIdleSec  int                     `json:"session_idle_sec"`
+DownBufBytes    int                     `json:"down_buf_bytes"`
+Padding         protocol.PaddingProfile `json:"padding"`
+Users           []UserConfig            `json:"users"`
 }
 
-// certReloader 自动感知证书续签并热更新，无需重启服务断流
+// certReloader 同时监控证书与私钥变更，加载失败时保留旧证书并限频重试
 type certReloader struct {
 certPath string
 keyPath  string
 
 mu          sync.RWMutex
 cert        *tls.Certificate
-lastMod     time.Time
+certMod     time.Time
+keyMod      time.Time
 lastChecked time.Time
 }
 
@@ -63,7 +74,11 @@ return r, nil
 }
 
 func (r *certReloader) reload() error {
-info, err := os.Stat(r.certPath)
+cInfo, err := os.Stat(r.certPath)
+if err != nil {
+return err
+}
+kInfo, err := os.Stat(r.keyPath)
 if err != nil {
 return err
 }
@@ -73,7 +88,8 @@ return err
 }
 r.mu.Lock()
 r.cert = &cert
-r.lastMod = info.ModTime()
+r.certMod = cInfo.ModTime()
+r.keyMod = kInfo.ModTime()
 r.lastChecked = time.Now()
 r.mu.Unlock()
 return nil
@@ -83,16 +99,24 @@ func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate,
 r.mu.RLock()
 cert := r.cert
 needCheck := time.Since(r.lastChecked) > 30*time.Second
-lastMod := r.lastMod
+certMod := r.certMod
+keyMod := r.keyMod
 r.mu.RUnlock()
 
 if needCheck {
-if info, err := os.Stat(r.certPath); err == nil && info.ModTime().After(lastMod) {
+cInfo, cErr := os.Stat(r.certPath)
+kInfo, kErr := os.Stat(r.keyPath)
+if cErr == nil && kErr == nil && (cInfo.ModTime().After(certMod) || kInfo.ModTime().After(keyMod)) {
 if err := r.reload(); err == nil {
-log.Printf("[TLS] reloaded certificate from %s", r.certPath)
+log.Printf("[TLS] reloaded certificate & key from %s", r.certPath)
 r.mu.RLock()
 cert = r.cert
 r.mu.RUnlock()
+} else {
+log.Printf("[TLS] reload failed (keeping previous cert): %v", err)
+r.mu.Lock()
+r.lastChecked = time.Now()
+r.mu.Unlock()
 }
 } else {
 r.mu.Lock()
@@ -150,9 +174,9 @@ DownBytes int64  `json:"down_bytes"`
 
 func (l *trafficLedger) Snapshot(reset bool) []userTrafficSnapshot {
 l.mu.RLock()
-defer l.mu.RUnlock()
-
 out := make([]userTrafficSnapshot, 0, len(l.stats))
+var pruneCandidates [][16]byte
+
 for h, c := range l.stats {
 var up, down int64
 if reset {
@@ -162,11 +186,15 @@ down = c.down.Swap(0)
 up = c.up.Load()
 down = c.down.Load()
 }
+u, exists := l.users.LookupUser(h)
 if up == 0 && down == 0 {
+if reset && !exists {
+pruneCandidates = append(pruneCandidates, h)
+}
 continue
 }
 uid := fmt.Sprintf("%x", h[:6])
-if u, ok := l.users.LookupUser(h); ok && u.ID != "" {
+if exists && u.ID != "" {
 uid = u.ID
 }
 out = append(out, userTrafficSnapshot{
@@ -174,6 +202,23 @@ UserID:    uid,
 UpBytes:   up,
 DownBytes: down,
 })
+if reset && !exists {
+pruneCandidates = append(pruneCandidates, h)
+}
+}
+l.mu.RUnlock()
+
+// 清理已结算且已从用户表移除的历史条目，防止 map 无限增长
+if len(pruneCandidates) > 0 {
+l.mu.Lock()
+for _, h := range pruneCandidates {
+if c, ok := l.stats[h]; ok && c.up.Load() == 0 && c.down.Load() == 0 {
+if _, stillExists := l.users.LookupUser(h); !stillExists {
+delete(l.stats, h)
+}
+}
+}
+l.mu.Unlock()
 }
 return out
 }
@@ -193,13 +238,18 @@ func startAdminHTTP(addr, token string, users *protocol.UserStore, ledger *traff
 if addr == "" {
 return nil
 }
+if strings.TrimSpace(token) == "" {
+log.Fatalf("[ADMIN] admin_listen=%s requires a non-empty admin_token; refusing to start unauthenticated admin API", addr)
+}
 if host, _, err := net.SplitHostPort(addr); err == nil && host != "127.0.0.1" && host != "::1" && host != "localhost" {
 log.Printf("[WARN] admin_listen=%s is not loopback; ensure firewall restricts access!", addr)
 }
 
+tokenBytes := []byte(token)
 mux := http.NewServeMux()
 checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
-if token != "" && r.Header.Get("X-Admin-Token") != token {
+got := []byte(r.Header.Get("X-Admin-Token"))
+if len(got) != len(tokenBytes) || subtle.ConstantTimeCompare(got, tokenBytes) != 1 {
 http.Error(w, "unauthorized", http.StatusUnauthorized)
 return false
 }
@@ -211,7 +261,6 @@ w.WriteHeader(http.StatusOK)
 _, _ = w.Write([]byte("ok\n"))
 })
 
-// GET /stats?reset=1（供面板 Node-Agent 增量记账拉取）
 mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 if !checkAuth(w, r) {
 return
@@ -221,7 +270,6 @@ w.Header().Set("Content-Type", "application/json")
 _ = json.NewEncoder(w).Encode(ledger.Snapshot(reset))
 })
 
-// POST /users（供面板 Node-Agent 零停机热更新用户表）
 mux.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
 if !checkAuth(w, r) {
 return
@@ -230,9 +278,10 @@ if r.Method != http.MethodPost {
 http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 return
 }
+r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 var list []UserConfig
 if err := json.NewDecoder(r.Body).Decode(&list); err != nil {
-http.Error(w, "invalid json", http.StatusBadRequest)
+http.Error(w, "invalid json or body too large", http.StatusBadRequest)
 return
 }
 users.ReplaceAll(toProtocolUsers(list))
@@ -267,7 +316,13 @@ if cfg.Listen == "" {
 cfg.Listen = ":443"
 }
 if cfg.PeerID == 0 {
-cfg.PeerID = 1
+cfg.PeerID = protocol.PeerA
+}
+if cfg.MaxConns <= 0 {
+cfg.MaxConns = defaultMaxConns
+}
+if cfg.MaxPreAuthConns <= 0 {
+cfg.MaxPreAuthConns = defaultMaxPreAuthConns
 }
 if cfg.Padding.WindowPackets == 0 {
 cfg.Padding = protocol.DefaultPaddingProfile()
@@ -285,27 +340,24 @@ defer replay.Close()
 
 ledger := newTrafficLedger(users)
 
-var mgr *session.Manager
-var mesh *transport.PeerMesh
-if cfg.MeshListen != "" || cfg.MeshRemote != "" {
-mesh = transport.NewPeerMesh(cfg.MeshListen, cfg.MeshRemote, func(sid, uh [16]byte, f *protocol.Frame) {
-mgr.HandleMeshFrame(sid, uh, f)
-})
-if err := mesh.Start(); err != nil {
-log.Fatalf("start peer mesh failed: %v", err)
-}
-defer mesh.Close()
-}
-
-mgr = session.NewManager(session.ManagerConfig{
+// 严格顺序：先初始化 Manager，再创建并绑定 PeerMesh，最后 Start 监听，杜绝空指针竞态
+mgr := session.NewManager(session.ManagerConfig{
 LocalPeerID:  cfg.PeerID,
-Mesh:         mesh,
 Padding:      cfg.Padding,
 SessionIdle:  time.Duration(cfg.SessionIdleSec) * time.Second,
 DownBufBytes: cfg.DownBufBytes,
 OnTraffic:    ledger.Record,
 })
 defer mgr.Close()
+
+if cfg.MeshListen != "" || cfg.MeshRemote != "" {
+mesh := transport.NewPeerMeshWithSecret(cfg.MeshListen, cfg.MeshRemote, []byte(cfg.MeshSecret), mgr.HandleMeshFrame)
+mgr.SetMesh(mesh)
+if err := mesh.Start(); err != nil {
+log.Fatalf("start peer mesh failed: %v", err)
+}
+defer mesh.Close()
+}
 
 adminSrv := startAdminHTTP(cfg.AdminListen, cfg.AdminToken, users, ledger)
 
@@ -319,8 +371,11 @@ if err != nil {
 log.Fatalf("tls listen on %s failed: %v", cfg.Listen, err)
 }
 
-log.Printf("[SPLIT-SERVER] Peer=%d listen=%s mesh=%s->%s fallback=%s users=%d",
-cfg.PeerID, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users))
+preAuthSem := make(chan struct{}, cfg.MaxPreAuthConns)
+connSem := make(chan struct{}, cfg.MaxConns)
+
+log.Printf("[SPLIT-SERVER] Peer=%d listen=%s mesh=%s->%s fallback=%s users=%d maxConns=%d",
+cfg.PeerID, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users), cfg.MaxConns)
 
 go func() {
 for {
@@ -328,11 +383,26 @@ conn, err := ln.Accept()
 if err != nil {
 return
 }
+select {
+case preAuthSem <- struct{}{}:
+default:
+_ = conn.Close()
+continue
+}
+
 go func(c net.Conn) {
-auth, err := transport.PeekAuthOrFallback(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecord)
+auth, err := transport.PeekAuthOrFallbackScoped(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecordForUser)
+<-preAuthSem
 if err != nil {
 return
 }
+select {
+case connSem <- struct{}{}:
+default:
+_ = c.Close()
+return
+}
+defer func() { <-connSem }()
 mgr.HandleClientConn(c, auth)
 }(conn)
 }
