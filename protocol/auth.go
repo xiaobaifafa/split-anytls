@@ -79,16 +79,29 @@ userHash [16]byte
 nonce    [16]byte
 }
 
-// ReplayCache 带单用户配额隔离与全局上限保护的滑动窗口防重放缓存
+// ReplayStats 用于暴露防重放表占用率与拒绝指标（支持告警监控）
+type ReplayStats struct {
+Entries         int
+MaxEntries      int
+ActiveUsers     int
+ReplayRejected  uint64
+PerUserRejected uint64
+GlobalRejected  uint64
+}
+
+// ReplayCache 带单用户配额隔离、亚秒安全 TTL 与全局上限保护的滑动防重放缓存
 type ReplayCache struct {
-mu         sync.Mutex
-entries    map[replayKey]int64
-userCounts map[[16]byte]int
-ttlSec     int64
-maxEntries int
-maxPerUser int
-stopCh     chan struct{}
-closeOnce  sync.Once
+mu              sync.Mutex
+entries         map[replayKey]int64 // UnixNano 过期时间戳
+userCounts      map[[16]byte]int
+ttlNs           int64
+maxEntries      int
+maxPerUser      int
+replayRejected  uint64
+perUserRejected uint64
+globalRejected  uint64
+stopCh          chan struct{}
+closeOnce       sync.Once
 }
 
 func NewReplayCache(ttl time.Duration, maxEntries int) *ReplayCache {
@@ -111,7 +124,7 @@ maxPerUser = maxEntries
 rc := &ReplayCache{
 entries:    make(map[replayKey]int64),
 userCounts: make(map[[16]byte]int),
-ttlSec:     int64(ttl.Seconds()),
+ttlNs:      ttl.Nanoseconds(),
 maxEntries: maxEntries,
 maxPerUser: maxPerUser,
 stopCh:     make(chan struct{}),
@@ -120,25 +133,31 @@ go rc.cleanupLoop()
 return rc
 }
 
-// CheckAndRecord 兼容旧签名（归入默认命名空间）
 func (rc *ReplayCache) CheckAndRecord(nonce [16]byte) bool {
 return rc.CheckAndRecordForUser([16]byte{}, nonce)
 }
 
-// CheckAndRecordForUser 按用户隔离校验并记录 Nonce，防止单租户打爆全局缓存
+// CheckAndRecordForUser 按用户隔离校验并记录 Nonce；容量耗尽时 fail-closed 并记录拒绝指标
 func (rc *ReplayCache) CheckAndRecordForUser(userHash, nonce [16]byte) bool {
-now := time.Now().Unix()
+now := time.Now().UnixNano()
 key := replayKey{userHash: userHash, nonce: nonce}
 
 rc.mu.Lock()
 defer rc.mu.Unlock()
 
 if exp, exists := rc.entries[key]; exists && exp > now {
+rc.replayRejected++
 return false
 }
+
 if rc.userCounts[userHash] >= rc.maxPerUser || len(rc.entries) >= rc.maxEntries {
 rc.evictExpiredLocked(now)
-if rc.userCounts[userHash] >= rc.maxPerUser || len(rc.entries) >= rc.maxEntries {
+if rc.userCounts[userHash] >= rc.maxPerUser {
+rc.perUserRejected++
+return false
+}
+if len(rc.entries) >= rc.maxEntries {
+rc.globalRejected++
 return false
 }
 }
@@ -146,8 +165,21 @@ return false
 if _, existedExpired := rc.entries[key]; !existedExpired {
 rc.userCounts[userHash]++
 }
-rc.entries[key] = now + rc.ttlSec
+rc.entries[key] = now + rc.ttlNs
 return true
+}
+
+func (rc *ReplayCache) Stats() ReplayStats {
+rc.mu.Lock()
+defer rc.mu.Unlock()
+return ReplayStats{
+Entries:         len(rc.entries),
+MaxEntries:      rc.maxEntries,
+ActiveUsers:     len(rc.userCounts),
+ReplayRejected:  rc.replayRejected,
+PerUserRejected: rc.perUserRejected,
+GlobalRejected:  rc.globalRejected,
+}
 }
 
 func (rc *ReplayCache) evictExpiredLocked(now int64) {
@@ -170,7 +202,7 @@ for {
 select {
 case <-ticker.C:
 rc.mu.Lock()
-rc.evictExpiredLocked(time.Now().Unix())
+rc.evictExpiredLocked(time.Now().UnixNano())
 rc.mu.Unlock()
 case <-rc.stopCh:
 return

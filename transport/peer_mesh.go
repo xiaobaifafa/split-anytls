@@ -19,7 +19,7 @@ import (
 const (
 meshPrefixSize       = 32 // 16B SessionID + 16B UserHash
 meshHandshakeSize    = 48 // 8B Timestamp + 16B Nonce + 24B HMAC-SHA256
-meshShardCount       = 4  // 4 连接分片，按 SessionID 路由防队头阻塞且保序
+meshShardCount       = 4
 meshMaxIncomingConns = 32
 meshIdleTimeout      = 90 * time.Second
 meshFrameReadTimeout = 5 * time.Second
@@ -28,18 +28,36 @@ meshFrameReadTimeout = 5 * time.Second
 type MeshFrameHandler func(sessionID [16]byte, userHash [16]byte, f *protocol.Frame)
 
 type meshShard struct {
-mu   sync.Mutex
-conn net.Conn
+mu     sync.Mutex
+closed bool
+conn   net.Conn
 }
 
-// PeerMesh 负责节点 A 与节点 B 之间经 WireGuard 内网的分片透传、认证与超时防护
+func writeFull(w io.Writer, b []byte) error {
+for len(b) > 0 {
+n, err := w.Write(b)
+if err != nil {
+return err
+}
+if n <= 0 {
+return io.ErrShortWrite
+}
+b = b[n:]
+}
+return nil
+}
+
+// PeerMesh 负责节点 A 与节点 B 经 WireGuard 内网的分片透传、握手鉴权与严格生命周期管理
 type PeerMesh struct {
 listenAddr string
 remoteAddr string
 secret     []byte
 onFrame    MeshFrameHandler
 
-ln     net.Listener
+stateMu sync.Mutex
+closed  bool
+ln      net.Listener
+
 shards [meshShardCount]meshShard
 
 inSem   chan struct{}
@@ -75,21 +93,30 @@ return m
 }
 
 func (m *PeerMesh) Start() error {
+m.stateMu.Lock()
+if m.closed {
+m.stateMu.Unlock()
+return net.ErrClosed
+}
 if m.listenAddr == "" {
+m.stateMu.Unlock()
 return nil
 }
 ln, err := net.Listen("tcp", m.listenAddr)
 if err != nil {
+m.stateMu.Unlock()
 return err
 }
 m.ln = ln
-go m.acceptLoop()
+m.stateMu.Unlock()
+
+go m.acceptLoop(ln)
 return nil
 }
 
-func (m *PeerMesh) acceptLoop() {
+func (m *PeerMesh) acceptLoop(ln net.Listener) {
 for {
-conn, err := m.ln.Accept()
+conn, err := ln.Accept()
 if err != nil {
 select {
 case <-m.ctx.Done():
@@ -140,7 +167,7 @@ return errors.New("transport: mesh handshake replay")
 return nil
 }
 
-func (m *PeerMesh) writeHandshake(conn net.Conn) error {
+func (m *PeerMesh) writeHandshake(w io.Writer) error {
 if len(m.secret) == 0 {
 return nil
 }
@@ -153,10 +180,25 @@ mac := hmac.New(sha256.New, m.secret)
 mac.Write(raw[0:24])
 copy(raw[24:48], mac.Sum(nil)[:24])
 
+if conn, ok := w.(net.Conn); ok {
 _ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-_, err := conn.Write(raw[:])
-_ = conn.SetWriteDeadline(time.Time{})
+defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+}
+return writeFull(w, raw[:])
+}
+
+func (m *PeerMesh) writePrefixedFrame(w io.Writer, sessionID, userHash [16]byte, f *protocol.Frame) error {
+var prefix [meshPrefixSize]byte
+copy(prefix[0:16], sessionID[:])
+copy(prefix[16:32], userHash[:])
+
+fwd := *f
+fwd.PadLen = 0
+
+if err := writeFull(w, prefix[:]); err != nil {
 return err
+}
+return protocol.WriteFrame(w, &fwd)
 }
 
 func (m *PeerMesh) serveIncoming(conn net.Conn) {
@@ -188,7 +230,6 @@ return
 
 var prefix [meshPrefixSize]byte
 for {
-// 空闲等待首字节允许 90s；一旦收到首字节，剩余前缀与整帧必须在 5s 内收完，防御慢速连接占用
 _ = conn.SetReadDeadline(time.Now().Add(meshIdleTimeout))
 if _, err := io.ReadFull(conn, prefix[:1]); err != nil {
 return
@@ -211,8 +252,10 @@ m.onFrame(sessionID, userHash, f)
 }
 }
 
-// Forward 按 SessionID 分片转发至对端节点，兼顾同会话保序与跨会话并行
 func (m *PeerMesh) Forward(sessionID [16]byte, userHash [16]byte, f *protocol.Frame) error {
+if m.ctx.Err() != nil {
+return net.ErrClosed
+}
 if m.remoteAddr == "" {
 return errors.New("transport: remote mesh peer not configured")
 }
@@ -221,18 +264,22 @@ shard := &m.shards[int(sessionID[0])%meshShardCount]
 shard.mu.Lock()
 defer shard.mu.Unlock()
 
-var prefix [meshPrefixSize]byte
-copy(prefix[0:16], sessionID[:])
-copy(prefix[16:32], userHash[:])
-
-fwd := *f
-fwd.PadLen = 0
-
 for attempt := 0; attempt < 2; attempt++ {
+if shard.closed || m.ctx.Err() != nil {
+return net.ErrClosed
+}
 if shard.conn == nil {
-conn, err := net.DialTimeout("tcp", m.remoteAddr, 2*time.Second)
+dialer := &net.Dialer{Timeout: 2 * time.Second}
+conn, err := dialer.DialContext(m.ctx, "tcp", m.remoteAddr)
 if err != nil {
+if m.ctx.Err() != nil {
+return net.ErrClosed
+}
 return err
+}
+if shard.closed || m.ctx.Err() != nil {
+_ = conn.Close()
+return net.ErrClosed
 }
 if tc, ok := conn.(*net.TCPConn); ok {
 _ = tc.SetNoDelay(true)
@@ -247,14 +294,12 @@ shard.conn = conn
 }
 
 _ = shard.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-if _, err := shard.conn.Write(prefix[:]); err != nil {
+if err := m.writePrefixedFrame(shard.conn, sessionID, userHash, f); err != nil {
 _ = shard.conn.Close()
 shard.conn = nil
-continue
+if shard.closed || m.ctx.Err() != nil {
+return net.ErrClosed
 }
-if err := protocol.WriteFrame(shard.conn, &fwd); err != nil {
-_ = shard.conn.Close()
-shard.conn = nil
 continue
 }
 return nil
@@ -266,9 +311,16 @@ func (m *PeerMesh) Close() error {
 var retErr error
 m.closeOnce.Do(func() {
 m.cancel()
-if m.ln != nil {
-retErr = m.ln.Close()
+
+m.stateMu.Lock()
+m.closed = true
+ln := m.ln
+m.ln = nil
+m.stateMu.Unlock()
+if ln != nil {
+retErr = ln.Close()
 }
+
 m.inMu.Lock()
 for c := range m.inConns {
 _ = c.Close()
@@ -278,6 +330,7 @@ m.inMu.Unlock()
 
 for i := range m.shards {
 m.shards[i].mu.Lock()
+m.shards[i].closed = true
 if m.shards[i].conn != nil {
 _ = m.shards[i].conn.Close()
 m.shards[i].conn = nil

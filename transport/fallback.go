@@ -12,6 +12,7 @@ import (
 
 const (
 MaxConcurrentFallbacks = 512
+firstReadTotalTimeout  = 3 * time.Second
 fallbackHalfCloseDrain = 5 * time.Second
 )
 
@@ -56,7 +57,6 @@ return true
 return false
 }
 
-// PeekAuthOrFallback 兼容旧签名的首包鉴权与无痕回落入口
 func PeekAuthOrFallback(
 conn net.Conn,
 fallbackTarget string,
@@ -72,7 +72,7 @@ return checkReplay(nonce)
 return PeekAuthOrFallbackScoped(conn, fallbackTarget, lookupPSK, scoped)
 }
 
-// PeekAuthOrFallbackScoped 校验首包（支持按用户隔离防重放），任意异常无痕回落至真实 Web 后端
+// PeekAuthOrFallbackScoped 增量读取首包：命中 HTTP 前缀零等待回落，非 HTTP 在总超时内完整等待分段鉴权头
 func PeekAuthOrFallbackScoped(
 conn net.Conn,
 fallbackTarget string,
@@ -80,24 +80,30 @@ lookupPSK func([16]byte) ([]byte, bool),
 checkReplay func(userHash, nonce [16]byte) bool,
 ) (*protocol.AuthHeader, error) {
 buf := make([]byte, protocol.AuthHeaderSize)
-_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-n, err := conn.Read(buf)
+_ = conn.SetReadDeadline(time.Now().Add(firstReadTotalTimeout))
+
+n := 0
+var readErr error
+for n < protocol.AuthHeaderSize {
+var m int
+m, readErr = conn.Read(buf[n:])
+if m > 0 {
+n += m
+if n >= 4 && looksLikeHTTP(buf[:n]) {
 _ = conn.SetReadDeadline(time.Time{})
-
-if err != nil && n == 0 {
-_ = conn.Close()
-return nil, err
-}
-
-if n < protocol.AuthHeaderSize {
-if looksLikeHTTP(buf[:n]) {
 go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
 return nil, io.EOF
 }
-_ = conn.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
-more, _ := io.ReadFull(conn, buf[n:])
+}
+if readErr != nil {
+break
+}
+}
 _ = conn.SetReadDeadline(time.Time{})
-n += more
+
+if n == 0 && readErr != nil {
+_ = conn.Close()
+return nil, readErr
 }
 
 if n == protocol.AuthHeaderSize {
@@ -126,7 +132,6 @@ _ = cw.CloseWrite()
 }
 }
 
-// spliceFallback 双向完整转发并保留 TCP 半关闭语义，受全局并发信号量约束
 func spliceFallback(clientConn net.Conn, target string) {
 defer clientConn.Close()
 
@@ -158,7 +163,6 @@ _, _ = io.Copy(clientConn, backend)
 closeWriteIfSupported(clientConn)
 }()
 
-// 等待单向结束后给另一方向留出 5 秒排空窗口，避免截断 HTTP 响应也杜绝协程泄漏
 select {
 case <-c2bDone:
 _ = backend.SetReadDeadline(time.Now().Add(fallbackHalfCloseDrain))

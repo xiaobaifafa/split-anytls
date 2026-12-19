@@ -5,6 +5,7 @@ import (
 "crypto/subtle"
 "crypto/tls"
 "encoding/json"
+"errors"
 "flag"
 "fmt"
 "log"
@@ -26,6 +27,7 @@ import (
 const (
 defaultMaxConns        = 4096
 defaultMaxPreAuthConns = 512
+minMeshSecretLen       = 32
 maxAdminBodyBytes      = 4 << 20 // 4MB
 )
 
@@ -53,7 +55,26 @@ Padding         protocol.PaddingProfile `json:"padding"`
 Users           []UserConfig            `json:"users"`
 }
 
-// certReloader 同时监控证书与私钥变更，加载失败时保留旧证书并限频重试
+// validateServerConfig 生产安全准入校验：强制 MeshSecret >= 32B 与 AdminToken 非空
+func validateServerConfig(cfg *ServerConfig) error {
+if cfg.MeshListen != "" || cfg.MeshRemote != "" {
+if len(strings.TrimSpace(cfg.MeshSecret)) < minMeshSecretLen {
+return fmt.Errorf("mesh_secret must contain at least %d bytes when mesh is enabled", minMeshSecretLen)
+}
+if cfg.MeshListen != "" {
+if host, _, err := net.SplitHostPort(cfg.MeshListen); err == nil {
+if host == "" || host == "0.0.0.0" || host == "::" {
+log.Printf("[WARN] mesh_listen=%s binds wildcard address; bind to WireGuard private IP only!", cfg.MeshListen)
+}
+}
+}
+}
+if cfg.AdminListen != "" && strings.TrimSpace(cfg.AdminToken) == "" {
+return errors.New("admin_token must be non-empty when admin_listen is enabled")
+}
+return nil
+}
+
 type certReloader struct {
 certPath string
 keyPath  string
@@ -208,7 +229,6 @@ pruneCandidates = append(pruneCandidates, h)
 }
 l.mu.RUnlock()
 
-// 清理已结算且已从用户表移除的历史条目，防止 map 无限增长
 if len(pruneCandidates) > 0 {
 l.mu.Lock()
 for _, h := range pruneCandidates {
@@ -239,7 +259,7 @@ if addr == "" {
 return nil
 }
 if strings.TrimSpace(token) == "" {
-log.Fatalf("[ADMIN] admin_listen=%s requires a non-empty admin_token; refusing to start unauthenticated admin API", addr)
+log.Fatalf("[ADMIN] admin_listen=%s requires a non-empty admin_token", addr)
 }
 if host, _, err := net.SplitHostPort(addr); err == nil && host != "127.0.0.1" && host != "::1" && host != "localhost" {
 log.Printf("[WARN] admin_listen=%s is not loopback; ensure firewall restricts access!", addr)
@@ -312,6 +332,9 @@ var cfg ServerConfig
 if err := json.Unmarshal(raw, &cfg); err != nil {
 log.Fatalf("parse config failed: %v", err)
 }
+if err := validateServerConfig(&cfg); err != nil {
+log.Fatalf("invalid config: %v", err)
+}
 if cfg.Listen == "" {
 cfg.Listen = ":443"
 }
@@ -340,7 +363,6 @@ defer replay.Close()
 
 ledger := newTrafficLedger(users)
 
-// 严格顺序：先初始化 Manager，再创建并绑定 PeerMesh，最后 Start 监听，杜绝空指针竞态
 mgr := session.NewManager(session.ManagerConfig{
 LocalPeerID:  cfg.PeerID,
 Padding:      cfg.Padding,
