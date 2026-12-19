@@ -234,11 +234,25 @@ func TestConcurrentDuplexRotate(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
 
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancelRun()
+	watchdog := time.AfterFunc(25*time.Second, func() {
+		sc.streamMu.RLock()
+		var openIDs []uint32
+		for id := range sc.streams {
+			openIDs = append(openIDs, id)
+		}
+		sc.streamMu.RUnlock()
+		t.Logf("watchdog timeout: still open streams=%v duplexConns=%d", openIDs, nodeB.duplexCount.Load())
+		sc.Close()
+	})
+	defer watchdog.Stop()
+
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			st, _, _, err := sc.DialStream(context.Background(), protocol.NetTCP, eHost, ePort)
+			st, _, _, err := sc.DialStream(runCtx, protocol.NetTCP, eHost, ePort)
 			if err != nil {
 				errCh <- err
 				return
