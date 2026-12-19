@@ -1,3 +1,3 @@
-﻿module github.com/<YOUR_GITHUB_USER>/split-anytls
+module github.com/xiaobaifafa/split-anytls
 
 go 1.23
