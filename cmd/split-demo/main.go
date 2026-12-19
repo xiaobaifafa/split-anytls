@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -39,7 +40,7 @@ func main() {
 
 	time.Sleep(300 * time.Millisecond)
 
-	// 3. 启动 SplitClient（故意将换链阈值调低至 2MB，方便本地 curl 下载大文件直接观察无缝换链）
+	// 3. 启动 SplitClient（将下行换链阈值设为 2MB，方便本地 curl 直接触发无缝换链）
 	sc, err := client.NewSplitClient(client.ClientConfig{
 		PSK: psk,
 		PeerA: client.PeerEndpoint{
@@ -83,11 +84,6 @@ func startPeerNode(name string, peerID uint8, tlsAddr, meshListen, meshRemote, f
 	mgr = session.NewManager(session.ManagerConfig{
 		LocalPeerID: peerID,
 		Mesh:        mesh,
-		OnTraffic: func(_ [16]byte, up, down int64) {
-			if down > 0 || up > 0 {
-				// 仅在调试阶段按需查看，避免大文件刷屏
-			}
-		},
 	})
 
 	ln, err := tls.Listen("tcp", tlsAddr, &tls.Config{
@@ -195,14 +191,14 @@ func handleSOCKS5(conn net.Conn, sc *client.SplitClient) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 
-	stream, uplink, egress, err := sc.DialStream(conn.Context, protocol.NetTCP, host, port)
+	stream, uplink, egress, err := sc.DialStream(context.Background(), protocol.NetTCP, host, port)
 	if err != nil {
 		_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	defer stream.Close()
 
-	log.Printf("[ROUTE] %s:%d | Uplink=Peer-%d -> WireGuard -> Egress/Downlink=Peer-%d", host, port, uplink, egress)
+	log.Printf("[ROUTE] %s:%d | Uplink=Peer-%d -> Mesh -> Egress/Downlink=Peer-%d", host, port, uplink, egress)
 	_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 
 	done := make(chan struct{}, 2)
