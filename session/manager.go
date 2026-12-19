@@ -326,4 +326,182 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 			upCh:    make(chan []byte, 128),
 		}
 		s.streamMu.Lock()
-		if s
+		if s.closed.Load() {
+			s.streamMu.Unlock()
+			return
+		}
+		s.streams[f.StreamID] = st
+		s.streamMu.Unlock()
+		go s.openEgressStream(st, f.Payload)
+
+	case protocol.CmdData:
+		s.streamMu.Lock()
+		st, ok := s.streams[f.StreamID]
+		s.streamMu.Unlock()
+		if !ok {
+			_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: f.StreamID})
+			return
+		}
+		if len(f.Payload) == 0 {
+			return
+		}
+		if !st.sendUp(f.Payload) {
+			// 超出信用窗口缓冲上限或流已关闭，强制断开防 OOM
+			s.closeStream(f.StreamID, true)
+		}
+
+	case protocol.CmdFin:
+		s.streamMu.Lock()
+		st, ok := s.streams[f.StreamID]
+		s.streamMu.Unlock()
+		if ok {
+			st.closeUp()
+		}
+
+	case protocol.CmdRst:
+		s.closeStream(f.StreamID, false)
+	}
+}
+
+func (s *Session) openEgressStream(st *egressStream, rawTarget []byte) {
+	target, err := protocol.DecodeTargetAddr(rawTarget)
+	if err != nil {
+		s.closeStream(st.id, true)
+		return
+	}
+
+	network := "tcp"
+	if target.NetType == protocol.NetUDP {
+		network = "udp"
+	}
+	addr := net.JoinHostPort(target.Host, strconv.Itoa(int(target.Port)))
+	conn, err := net.DialTimeout(network, addr, DefaultDialTimeout)
+	if err != nil {
+		s.closeStream(st.id, true)
+		return
+	}
+
+	s.streamMu.Lock()
+	if _, exists := s.streams[st.id]; !exists || s.closed.Load() {
+		s.streamMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	st.mu.Lock()
+	st.conn = conn
+	st.mu.Unlock()
+	s.streamMu.Unlock()
+
+	// 独立写协程消费 upCh，避免慢目标站点阻塞同一会话下的其他并发流
+	go func() {
+		for data := range st.upCh {
+			n, wErr := conn.Write(data)
+			if wErr != nil {
+				s.closeStream(st.id, true)
+				return
+			}
+			if s.mgr.cfg.OnTraffic != nil {
+				s.mgr.cfg.OnTraffic(s.userHash, int64(n), 0)
+			}
+			if delta := st.recvWin.Consume(n); delta > 0 {
+				_ = s.enqueueDownlink(&protocol.Frame{
+					Cmd:      protocol.CmdWindowUpdate,
+					StreamID: st.id,
+					Payload:  EncodeUint32(delta),
+				})
+			}
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+
+	s.readTargetLoop(st, conn)
+}
+
+func (s *Session) readTargetLoop(st *egressStream, conn net.Conn) {
+	defer s.closeStream(st.id, false)
+
+	// 前 16 次读取使用小块，保证首窗内每帧直接 1:1 映射 Seq 并叠加动态填充
+	smallBuf := make([]byte, 768)
+	largeBuf := make([]byte, 16384)
+	pktCount := 0
+
+	for {
+		buf := largeBuf
+		if pktCount < s.mgr.cfg.Padding.WindowPackets {
+			buf = smallBuf
+		}
+		n, err := conn.Read(buf)
+		if n > 0 {
+			pktCount++
+			s.touch()
+			payload := make([]byte, n)
+			copy(payload, buf[:n])
+
+			if s.mgr.cfg.OnTraffic != nil {
+				s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
+			}
+			if enqErr := s.enqueueDownlink(&protocol.Frame{
+				Cmd:      protocol.CmdData,
+				StreamID: st.id,
+				Payload:  payload,
+			}); enqErr != nil {
+				return
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdFin, StreamID: st.id})
+			} else {
+				_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: st.id})
+			}
+			return
+		}
+	}
+}
+
+func (s *Session) closeStream(streamID uint32, sendRst bool) {
+	s.streamMu.Lock()
+	st, ok := s.streams[streamID]
+	if ok {
+		delete(s.streams, streamID)
+	}
+	s.streamMu.Unlock()
+
+	if !ok {
+		return
+	}
+	st.closeUp()
+	st.closeConn()
+	if sendRst {
+		_ = s.enqueueDownlink(&protocol.Frame{Cmd: protocol.CmdRst, StreamID: streamID})
+	}
+}
+
+func (s *Session) closeAll() {
+	if !s.closed.CompareAndSwap(false, true) {
+		return
+	}
+	s.downMu.Lock()
+	if s.downCancel != nil {
+		s.downCancel()
+	}
+	if s.downConn != nil {
+		_ = s.downConn.Close()
+	}
+	s.downMu.Unlock()
+
+	s.streamMu.Lock()
+	all := make([]*egressStream, 0, len(s.streams))
+	for id, st := range s.streams {
+		all = append(all, st)
+		delete(s.streams, id)
+	}
+	s.streamMu.Unlock()
+
+	for _, st := range all {
+		st.closeUp()
+		st.closeConn()
+	}
+}
