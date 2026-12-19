@@ -15,10 +15,10 @@ const (
 
 // SendWindow 发送端信用窗口（客户端发上行时调用 Acquire，收到 CmdWindowUpdate 时调用 Add）
 type SendWindow struct {
-	mu      sync.Mutex
-	credit  int64
-	notify  chan struct{}
-	closed  bool
+	mu     sync.Mutex
+	credit int64
+	notify chan struct{}
+	closed bool
 }
 
 func NewSendWindow(initial uint32) *SendWindow {
