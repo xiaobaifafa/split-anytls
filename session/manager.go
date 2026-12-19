@@ -585,7 +585,7 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 		st := &egressStream{
 			id:         f.StreamID,
 			recvWin:    NewRecvWindow(WindowUpdateThresh),
-			recvCredit: DefaultStreamWindow,
+			recvCredit: int(DefaultStreamWindow),
 			upNotify:   make(chan struct{}, 1),
 		}
 

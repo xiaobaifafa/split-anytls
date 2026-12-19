@@ -25,7 +25,7 @@ func TestRecvWindowEnforcement(t *testing.T) {
 	st := &egressStream{
 		id:         1,
 		recvWin:    NewRecvWindow(WindowUpdateThresh),
-		recvCredit: DefaultStreamWindow,
+		recvCredit: int(DefaultStreamWindow),
 		upNotify:   make(chan struct{}, 1),
 	}
 	sess.streamMu.Lock()
@@ -33,14 +33,14 @@ func TestRecvWindowEnforcement(t *testing.T) {
 	sess.streamMu.Unlock()
 
 	chunk := bytes.Repeat([]byte("X"), 32*1024)
-	for i := 0; i < DefaultStreamWindow/(32*1024); i++ {
+	for i := 0; i < int(DefaultStreamWindow)/(32*1024); i++ {
 		sess.processLocalUplinkFrame(&protocol.Frame{
 			Cmd:      protocol.CmdData,
 			StreamID: 1,
 			Payload:  chunk,
 		})
 	}
-	if up, _ := mgr.BufferUsage(); up != DefaultStreamWindow {
+	if up, _ := mgr.BufferUsage(); up != int64(DefaultStreamWindow) {
 		t.Fatalf("expected buffered uplink %d, got %d", DefaultStreamWindow, up)
 	}
 
@@ -76,7 +76,7 @@ func TestGlobalUpDownBufferBudget(t *testing.T) {
 	}
 
 	// 1. 验证全局上行预算硬封顶 64KB
-	st := &egressStream{id: 1, recvWin: NewRecvWindow(WindowUpdateThresh), recvCredit: DefaultStreamWindow, upNotify: make(chan struct{}, 1)}
+	st := &egressStream{id: 1, recvWin: NewRecvWindow(WindowUpdateThresh), recvCredit: int(DefaultStreamWindow), upNotify: make(chan struct{}, 1)}
 	sess.streamMu.Lock()
 	sess.streams[1] = st
 	sess.streamMu.Unlock()
