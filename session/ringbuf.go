@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync"
 
-	"split-anytls/protocol"
+	"github.com/xiaobaifafa/split-anytls/protocol"
 )
 
 // DownlinkRingBuffer 按字节上限约束每会话内存，支撑无感换链与切网续传
