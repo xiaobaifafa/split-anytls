@@ -1,0 +1,17 @@
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+split-demo
+*.key
+*.pem
+*.crt
+*.env
+configs/*.conf
+configs/*.json
+!configs/*.example
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,28 @@
+{
+  "peer_id": 1,
+  "listen": ":443",
+  "tls_cert": "/etc/letsencrypt/live/node-a.example.com/fullchain.pem",
+  "tls_key": "/etc/letsencrypt/live/node-a.example.com/privkey.pem",
+  "fallback": "unix:///run/nginx-fallback.sock",
+  "mesh_listen": "10.77.0.1:19001",
+  "mesh_remote": "10.77.0.2:19001",
+  "admin_listen": "127.0.0.1:19090",
+  "admin_token": "change-this-local-admin-secret",
+  "session_idle_sec": 90,
+  "down_buf_bytes": 1048576,
+  "padding": {
+    "name": "web-default-v1",
+    "window_packets": 16,
+    "min_split": 180,
+    "max_split": 920,
+    "min_pad": 64,
+    "max_pad": 768,
+    "stop_after_window": true
+  },
+  "users": [
+    {
+      "id": "user-001",
+      "psk": "replace-with-32byte-random-user-secret"
+    }
+  ]
+}

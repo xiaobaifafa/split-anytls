@@ -30,21 +30,19 @@ func main() {
 psk := []byte("split-anytls-demo-secret-key-2026")
 tlsCert := mustGenerateSelfSignedCert()
 
-// 1. 启动本地模拟 Nginx/Caddy 回落站点（Unix Socket）与 15MB 换链压测源
 fallbackSock := filepath.Join(os.TempDir(), "split-anytls-fallback.sock")
 _ = os.Remove(fallbackSock)
 startFallbackHTTP(fallbackSock)
 startLocalDownloadServer("127.0.0.1:18080")
 
-// 2. 启动对等双活节点 Peer A 与 Peer B
 startPeerNode("Peer-A", uint8(client.PeerA), "127.0.0.1:18443", "127.0.0.1:19001", "127.0.0.1:19002", fallbackSock, psk, tlsCert)
 startPeerNode("Peer-B", uint8(client.PeerB), "127.0.0.1:28443", "127.0.0.1:19002", "127.0.0.1:19001", fallbackSock, psk, tlsCert)
 
 time.Sleep(300 * time.Millisecond)
 
-// 3. 启动 SplitClient（下行每 2MB 自动换链，15MB 下载将连续触发 7 次无缝重连续传）
 sc, err := client.NewSplitClient(client.ClientConfig{
-PSK: psk,
+PSK:         psk,
+Fingerprint: client.FingerprintChrome,
 PeerA: client.PeerEndpoint{
 ID:         client.PeerA,
 Addr:       "127.0.0.1:18443",
@@ -63,10 +61,7 @@ log.Fatalf("init client failed: %v", err)
 }
 defer sc.Close()
 
-// 4. 启动本地 SOCKS5 入口
-log.Println("🚀 Split-AnyTLS 本地双活联调已就绪！")
-log.Println("👉 15MB 换链压测: curl.exe -x socks5h://127.0.0.1:10808 -o NUL -w \"speed=%{speed_download}B/s size=%{size_download}\\n\" http://127.0.0.1:18080/download")
-log.Println("👉 回落探针测试: curl.exe -k https://127.0.0.1:18443/")
+log.Println("🚀 Split-AnyTLS 本地双活联调已就绪（uTLS=Chrome）！")
 serveSOCKS5("127.0.0.1:10808", sc)
 }
 
@@ -88,10 +83,10 @@ LocalPeerID: peerID,
 Mesh:        mesh,
 })
 
-// 服务端兼容 TLS 1.2 + TLS 1.3，贴近真实 Nginx 回落行为并兼容 Windows Schannel 探针
 ln, err := tls.Listen("tcp", tlsAddr, &tls.Config{
 Certificates: []tls.Certificate{cert},
 MinVersion:   tls.VersionTLS12,
+NextProtos:   []string{"http/1.1"},
 })
 if err != nil {
 log.Fatalf("[%s] tls listen failed: %v", name, err)
@@ -129,7 +124,7 @@ go func() { _ = http.Serve(ln, mux) }()
 }
 
 func startLocalDownloadServer(addr string) {
-const totalBytes = 15 * 1024 * 1024 // 15,728,640 字节
+const totalBytes = 15 * 1024 * 1024
 chunk := make([]byte, 32*1024)
 for i := range chunk {
 chunk[i] = byte(i % 251)

@@ -120,7 +120,21 @@ func (s *Shaper) UpdateProfile(p PaddingProfile) {
 s.profile.Store(p)
 }
 
-// WriteShaped 对 CmdData 在首窗内动态填充；未分配 Seq 的上行大帧同时做随机拆片
+// WriteShapedPacket 仅叠加动态随机填充、绝不拆片，用于保持 UDP 数据报边界完整
+func (s *Shaper) WriteShapedPacket(w io.Writer, f *Frame) error {
+p := s.profile.Load().(PaddingProfile)
+idx := int(s.pktSeq.Add(1))
+
+out := *f
+if idx > p.WindowPackets && p.StopAfterWindow {
+out.PadLen = 0
+} else {
+out.PadLen = uint16(randRange(p.MinPad, p.MaxPad))
+}
+return WriteFrame(w, &out)
+}
+
+// WriteShaped 对 CmdData 在首窗内动态填充；未分配 Seq 的上行 TCP 大帧同时做随机拆片
 func (s *Shaper) WriteShaped(w io.Writer, f *Frame) error {
 p := s.profile.Load().(PaddingProfile)
 idx := int(s.pktSeq.Add(1))
@@ -131,7 +145,6 @@ out.PadLen = 0
 return WriteFrame(w, &out)
 }
 
-// 已分配会话级 Seq 的下行重传帧仅叠加随机填充、不做二次拆片，防止换链时同 Seq 分片被客户端去重误杀
 if out.Cmd != CmdData || out.Seq != 0 || len(out.Payload) <= p.MaxSplit || p.MaxSplit <= 0 {
 out.PadLen = uint16(randRange(p.MinPad, p.MaxPad))
 return WriteFrame(w, &out)

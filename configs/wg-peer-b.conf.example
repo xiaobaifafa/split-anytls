@@ -1,0 +1,11 @@
+[Interface]
+Address = 10.77.0.2/24
+ListenPort = 51820
+PrivateKey = <PEER_B_PRIVATE_KEY>
+MTU = 1380
+
+[Peer]
+PublicKey = <PEER_A_PUBLIC_KEY>
+Endpoint = <PEER_A_PUBLIC_IP>:51820
+AllowedIPs = 10.77.0.1/32
+PersistentKeepalive = 15
