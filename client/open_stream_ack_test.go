@@ -116,7 +116,11 @@ func TestOpenStreamSilentWriteReturnsConnForAckTimeoutRetirement(t *testing.T) {
 		ctx:    context.Background(),
 		sched:  sched,
 		peers:  map[PeerID]*peerChannel{PeerA: p},
-		cfg:    ClientConfig{Padding: protocol.DefaultPaddingProfile()},
+		cfg: ClientConfig{
+			Padding: protocol.DefaultPaddingProfile(),
+			DownRotateDuration: time.Hour,
+			UpRotateBytes: 1 << 30,
+		},
 	}
 
 	attempted, err, usedConn := c.sendUplinkWithConn(context.Background(), PeerA, &protocol.Frame{
