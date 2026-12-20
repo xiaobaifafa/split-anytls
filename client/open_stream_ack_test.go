@@ -90,16 +90,16 @@ func (c *silentWriteConn) Close() error {
 	c.once.Do(func() { close(c.closed) })
 	return nil
 }
-func (c *silentWriteConn) LocalAddr() net.Addr                { return testAddr("local") }
-func (c *silentWriteConn) RemoteAddr() net.Addr               { return testAddr("remote") }
+func (c *silentWriteConn) LocalAddr() net.Addr                { return openAckTestAddr("local") }
+func (c *silentWriteConn) RemoteAddr() net.Addr               { return openAckTestAddr("remote") }
 func (c *silentWriteConn) SetDeadline(time.Time) error        { return nil }
 func (c *silentWriteConn) SetReadDeadline(time.Time) error    { return nil }
 func (c *silentWriteConn) SetWriteDeadline(time.Time) error   { return nil }
 
-type testAddr string
+type openAckTestAddr string
 
-func (a testAddr) Network() string { return "test" }
-func (a testAddr) String() string  { return string(a) }
+func (a openAckTestAddr) Network() string { return "test" }
+func (a openAckTestAddr) String() string  { return string(a) }
 
 func TestOpenStreamSilentWriteReturnsConnForAckTimeoutRetirement(t *testing.T) {
 	silent := newSilentWriteConn()
