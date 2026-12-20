@@ -10,7 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha512"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -85,7 +85,7 @@ func realityTestDial(ctx context.Context, addr, serverName string, publicKey []b
 	if share==nil{return fail(io.ErrUnexpectedEOF)}
 	shared,err:=share.ECDH(serverPub);if err!=nil{return fail(err)}
 	authKey=make([]byte,32)
-	reader:=hkdf.New(sha512.New,shared,hello.Random[:20],[]byte("REALITY"))
+	reader:=hkdf.New(sha256.New,shared,hello.Random[:20],[]byte("REALITY"))
 	if _,err=io.ReadFull(reader,authKey);err!=nil{return fail(err)}
 	block,err:=aes.NewCipher(authKey);if err!=nil{return fail(err)}
 	gcm,err:=cipher.NewGCM(block);if err!=nil{return fail(err)}
