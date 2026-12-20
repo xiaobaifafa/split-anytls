@@ -3,6 +3,7 @@ package session
 import (
 	"net"
 	"testing"
+	"github.com/xiaobaifafa/split-anytls/protocol"
 	"time"
 )
 
@@ -56,4 +57,23 @@ func TestConcurrentDownlinkReplacementKeepsNewestGeneration(t *testing.T) {
 	_ = client2.Close()
 	s.closeAll()
 	select { case <-done2: case <-time.After(time.Second): t.Fatal("current downlink did not exit") }
+}
+
+func TestDuplexAttachAssignsBothChannelGenerations(t *testing.T) {
+	mgr,s:=newOpenAckTestSession(t)
+	client,server:=net.Pipe()
+	done:=make(chan struct{})
+	auth:=&protocol.AuthHeader{UserHash:s.userHash,SessionID:s.id,Role:protocol.RoleDuplex}
+	go func(){defer close(done);mgr.HandleClientConn(server,auth)}()
+	waitFor(t,func()bool{
+		s.upMu.Lock();up:=s.upConn==server;s.upMu.Unlock()
+		s.downMu.Lock();down:=s.downConn==server;s.downMu.Unlock()
+		return up&&down
+	})
+	s.upMu.Lock();upGen:=s.upGen;s.upMu.Unlock()
+	s.downMu.Lock();downGen:=s.downGen;s.downMu.Unlock()
+	if upGen==0||downGen==0||upGen==downGen {t.Fatalf("duplex channel generations must be distinct and nonzero: up=%d down=%d",upGen,downGen)}
+	_ = client.Close()
+	mgr.Close()
+	select {case <-done:case <-time.After(time.Second):t.Fatal("duplex connection did not exit after close")}
 }
