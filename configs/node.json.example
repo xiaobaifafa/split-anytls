@@ -1,6 +1,7 @@
 {
   "peer_id": 1,
   "listen": ":443",
+  "security_mode": "tls",
   "tls_cert": "/etc/letsencrypt/live/node-a.example.com/fullchain.pem",
   "tls_key": "/etc/letsencrypt/live/node-a.example.com/privkey.pem",
   "fallback": "unix:///run/nginx-fallback.sock",
