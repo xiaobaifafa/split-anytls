@@ -100,11 +100,12 @@ func TestStreamCollisionFloodAndSessionOwnership(t *testing.T) {
 	_ = protocol.WriteFrame(cConn, &protocol.Frame{Cmd: protocol.CmdOpenStream, StreamID: 3, Payload: addrBytes})
 
 	deadline := time.After(2 * time.Second)
-	for {
+	foundStreamLimitRst := false
+	for !foundStreamLimitRst {
 		select {
 		case f := <-downCh:
 			if f.Cmd == protocol.CmdRst && f.StreamID == 3 {
-				goto gotStreamLimitRst
+				foundStreamLimitRst = true
 			}
 			// OPEN_STREAM acceptance ACKs for streams 1 and 2 are expected
 			// before the quota rejection for stream 3.
@@ -112,8 +113,6 @@ func TestStreamCollisionFloodAndSessionOwnership(t *testing.T) {
 			t.Fatal("timed out waiting for stream limit CmdRst")
 		}
 	}
-
-gotStreamLimitRst:
 
 	// 不同 UserHash 尝试复用同一 SessionID 必须被直接关闭
 	cBad, sBad := net.Pipe()
