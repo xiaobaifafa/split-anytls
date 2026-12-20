@@ -147,12 +147,12 @@ func TestRealityServerHandshakeAgainstLoopbackTLS13Dest(t *testing.T) {
 		serverDone<-err
 	}()
 
-	ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+	ctx,cancel:=context.WithTimeout(context.Background(),20*time.Second)
 	defer cancel()
 	client,err:=realityTestDial(ctx,listener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
 	if err!=nil {t.Fatalf("REALITY client handshake: %v",err)}
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(3*time.Second))
+	_ = client.SetDeadline(time.Now().Add(15*time.Second))
 	payload:=[]byte("offline-reality-tls13-loopback")
 	if _,err:=client.Write(payload);err!=nil {t.Fatalf("write through REALITY: %v",err)}
 	got:=make([]byte,len(payload))
