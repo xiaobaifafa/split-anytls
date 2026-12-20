@@ -453,13 +453,13 @@ continue
 }
 
 go func(c net.Conn) {
+defer func() { <-preAuthSem }()
 if realityCfg != nil {
 		realityConn, realityErr := reality.Server(context.Background(), c, realityCfg)
 		if realityErr != nil { return }
 		c = realityConn
 	}
 auth, err := transport.PeekAuthOrFallbackScoped(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecordForUser)
-<-preAuthSem
 if err != nil {
 return
 }
