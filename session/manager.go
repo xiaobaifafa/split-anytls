@@ -551,7 +551,11 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		return
 	}
 	s.touch()
-	sentSeq := s.ringBuf.AckAndClamp(lastAckSeq)
+	sentSeq, validAck := s.ringBuf.ValidateAndAck(lastAckSeq)
+	if !validAck {
+		_ = conn.Close()
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	gen := s.connGen.Add(1)
