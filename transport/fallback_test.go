@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -94,7 +95,7 @@ func TestFallbackSlowIncompleteHeaderTimesOutAt250ms(t *testing.T) {
 	defer client.Close()
 	raw,_:=fallbackTestHeader()
 	result:=make(chan error,1)
-	go func(){_,err:=PeekAuthOrFallbackScoped(server,"tcp://"+backend.Addr().String(),nil,nil);result<-err}()
+	go func(){_,err:=PeekAuthOrFallbackScopedWithTimeout(server,"tcp://"+backend.Addr().String(),nil,nil,250*time.Millisecond);result<-err}()
 	go func(){_,_=client.Write(raw[:60])}()
 	start:=time.Now()
 	select {
@@ -115,7 +116,7 @@ func TestFallbackUnavailableTargetClosesCleanly(t *testing.T) {
 	client,server:=net.Pipe()
 	raw,_:=fallbackTestHeader()
 	result:=make(chan error,1)
-	go func(){_,err:=PeekAuthOrFallbackScoped(server,"tcp://"+target,nil,nil);result<-err}()
+	go func(){_,err:=PeekAuthOrFallbackScopedWithTimeout(server,"tcp://"+target,nil,nil,250*time.Millisecond);result<-err}()
 	go func(){_,_=client.Write(raw[:60])}()
 	select {case err:=<-result: if !errors.Is(err,io.EOF){t.Fatalf("result=%v",err)};case <-time.After(time.Second):t.Fatal("fallback did not time out")}
 	_ = client.SetReadDeadline(time.Now().Add(time.Second))
@@ -123,4 +124,60 @@ func TestFallbackUnavailableTargetClosesCleanly(t *testing.T) {
 	if _,err:=client.Read(b[:]); err==nil {t.Fatal("client connection remained open after fallback dial failure")}
 	_ = client.Close()
 	_ = server.Close()
+}
+
+func TestFallbackCompletesSlowTLSHandshakeBeforeAuthHeaderDeadline(t *testing.T) {
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+
+	cert := realityTestCertificate(t)
+	header, psk := fallbackTestHeader()
+	serverDone := make(chan error, 1)
+	go func() {
+		raw, acceptErr := backend.Accept()
+		if acceptErr != nil {
+			serverDone <- acceptErr
+			return
+		}
+		tlsConn := tls.Server(raw, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion: tls.VersionTLS13,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				time.Sleep(350 * time.Millisecond)
+				return nil, nil
+			},
+		})
+		auth, authErr := PeekAuthOrFallbackScoped(tlsConn, "", func([16]byte) ([]byte, bool) {
+			return psk, true
+		}, nil)
+		if authErr == nil && auth == nil {
+			serverDone <- errors.New("TLS connection returned neither auth nor error")
+			return
+		}
+		serverDone <- authErr
+	}()
+
+	client, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", backend.Addr().String(), &tls.Config{
+		ServerName: "reality.test",
+		InsecureSkipVerify: true,
+		MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("TLS handshake: %v", err)
+	}
+	defer client.Close()
+	if _, err := client.Write(header[:]); err != nil {
+		t.Fatalf("write v2 AuthHeader after slow handshake: %v", err)
+	}
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatalf("slow TLS handshake/auth failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow TLS handshake and AuthHeader read did not complete")
+	}
 }
