@@ -143,6 +143,7 @@ func TestPolicyPeerDialerOpenAckHalfOpenRetryAndRotation(t *testing.T) {
 		streams: make(map[uint32]*ClientStream),
 		ctx: clientCtx, cancel: clientCancel,
 	}
+	defer client.Close()
 
 	stream, uplink, _, err := client.DialStream(ctx, protocol.NetTCP, "example.com", 443)
 	if err != nil {
