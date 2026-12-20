@@ -258,16 +258,14 @@ func (m *Manager) HandleClientConn(conn net.Conn, auth *protocol.AuthHeader) {
 
 	switch auth.Role {
 	case protocol.RoleUp:
-		defer conn.Close()
-		m.readUplinkLoop(conn, sess)
+		sess.attachUplink(conn)
 
 	case protocol.RoleDown:
 		sess.attachDownlink(conn, auth.LastAckSeq)
 
 	case protocol.RoleDuplex:
 		go sess.attachDownlink(conn, auth.LastAckSeq)
-		defer conn.Close()
-		m.readUplinkLoop(conn, sess)
+		sess.attachUplink(conn)
 
 	default:
 		_ = conn.Close()
@@ -280,6 +278,25 @@ func (m *Manager) HandleMeshFrame(sessionID, userHash [16]byte, f *protocol.Fram
 		return
 	}
 	sess.processLocalUplinkFrame(f)
+}
+
+// attachUplink fences readers with a monotonically increasing connection generation.
+func (s *Session) attachUplink(conn net.Conn) {
+	if s.closed.Load() { _ = conn.Close(); return }
+	gen := s.connGen.Add(1)
+	s.upMu.Lock()
+	if s.closed.Load() { s.upMu.Unlock(); _ = conn.Close(); return }
+	old := s.upConn
+	s.upConn, s.upGen = conn, gen
+	s.upMu.Unlock()
+	if old != nil { _ = old.Close() }
+	defer func() {
+		s.upMu.Lock()
+		if s.upGen == gen && s.upConn == conn { s.upConn = nil }
+		s.upMu.Unlock()
+		_ = conn.Close()
+	}()
+	s.mgr.readUplinkLoop(conn, s)
 }
 
 func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
@@ -381,9 +398,16 @@ type Session struct {
 	ringBuf    *DownlinkRingBuffer
 	downNotify chan struct{}
 
+	connGen atomic.Uint64
+
+	upMu   sync.Mutex
+	upConn net.Conn
+	upGen  uint64
+
 	downMu     sync.Mutex
 	downCancel context.CancelFunc
 	downConn   net.Conn
+	downGen    uint64
 
 	streamMu sync.Mutex
 	streams  map[uint32]*egressStream
@@ -530,6 +554,7 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 	sentSeq := s.ringBuf.AckAndClamp(lastAckSeq)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	gen := s.connGen.Add(1)
 
 	s.downMu.Lock()
 	if s.closed.Load() {
@@ -538,17 +563,16 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		_ = conn.Close()
 		return
 	}
-	if s.downCancel != nil {
-		s.downCancel()
-	}
-	if s.downConn != nil {
-		_ = s.downConn.Close()
-	}
-	s.downCancel = cancel
-	s.downConn = conn
+	oldConn, oldCancel := s.downConn, s.downCancel
+	s.downGen, s.downCancel, s.downConn = gen, cancel, conn
 	s.downMu.Unlock()
+	if oldCancel != nil { oldCancel() }
+	if oldConn != nil { _ = oldConn.Close() }
 
 	defer func() {
+		s.downMu.Lock()
+		if s.downGen == gen && s.downConn == conn { s.downConn, s.downCancel = nil, nil }
+		s.downMu.Unlock()
 		cancel()
 		_ = conn.Close()
 	}()
