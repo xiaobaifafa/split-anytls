@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "rotation": {
+    "down_rotate_bytes_range": [8388608, 33554432],
+    "down_rotate_sec_range": [120, 300],
+    "up_rotate_bytes_range": [4194304, 16777216],
+    "up_rotate_sec_range": [120, 300],
+    "idle_rotate_sec_range": [25, 110]
+  },
+  "keepalive_pad": {
+    "enabled": true,
+    "interval_sec_range": [4, 18],
+    "bytes_range": [32, 256]
+  },
+  "scheduler": {
+    "role_mode": "random_alternate",
+    "udp_sticky": true
+  },
+  "padding": {
+    "name": "web-default-v1",
+    "window_packets": 16,
+    "min_split": 180,
+    "max_split": 920,
+    "min_pad": 64,
+    "max_pad": 768,
+    "stop_after_window": true
+  },
+  "session": {
+    "idle_ttl_sec": 90,
+    "down_buf_bytes": 1048576
+  },
+  "peers": {
+    "peer_a": {
+      "id": 1,
+      "addr": "",
+      "security_mode": "tls",
+      "tls": {
+        "server_name": "",
+        "fallback": "",
+        "fingerprint": "chrome",
+        "insecure": false
+      },
+      "reality": {
+        "dest": "",
+        "server_names": [],
+        "private_key": "",
+        "public_key": "",
+        "short_ids": [],
+        "fingerprint": "chrome"
+      }
+    },
+    "peer_b": {
+      "id": 2,
+      "addr": "",
+      "security_mode": "tls",
+      "tls": {
+        "server_name": "",
+        "fallback": "",
+        "fingerprint": "chrome",
+        "insecure": false
+      },
+      "reality": {
+        "dest": "",
+        "server_names": [],
+        "private_key": "",
+        "public_key": "",
+        "short_ids": [],
+        "fingerprint": "chrome"
+      }
+    }
+  }
+}
