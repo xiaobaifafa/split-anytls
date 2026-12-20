@@ -41,6 +41,8 @@ func TestAckSequenceComparisonAcrossUint32Wrap(t *testing.T) {
 	}
 	if got,ok := r.ValidateAndAck(1); !ok || got != 1 { t.Fatalf("wrapped ack = (%d,%v), want (1,true)", got,ok) }
 	frames := r.ReplayFrom(1)
+	if _, ok := r.ValidateAndAck(^uint32(0)); ok { t.Fatal("pre-wrap acknowledgement was accepted as a rollback") }
+	if _, ok := r.ValidateAndAck(2); ok { t.Fatal("future post-wrap acknowledgement was accepted") }
 	if len(frames) != 0 { t.Fatalf("frames after wrapped ack = %+v, want none", frames) }
 }
 
