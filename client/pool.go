@@ -689,7 +689,9 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			continue
 		}
 		p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
-		p.upLastData = time.Now()
+		if f.Cmd != protocol.CmdPaddingSync {
+			p.upLastData = time.Now()
+		}
 		p.upMu.Unlock()
 
 		if dialed {
@@ -875,6 +877,9 @@ func (c *SplitClient) uplinkMaintenanceLoop() {
 				if keepalive {
 					padLen = uint16(c.policy.KeepalivePad.BytesRange.Sample())
 					p.upNextKeepalive = now.Add(c.sampleKeepaliveInterval())
+					// Reserve this connection while the probe is written so
+					// normal uplink writers cannot interleave another frame.
+					p.upDraining = true
 				}
 				p.upMu.Unlock()
 
@@ -889,15 +894,24 @@ func (c *SplitClient) uplinkMaintenanceLoop() {
 					PadLen:     padLen,
 				})
 				stopCancel()
-				if err != nil {
-					p.invalidateUpConnIf(conn)
-					continue
-				}
+
 				p.upMu.Lock()
-				if p.upConn == conn {
-					p.upBytes += int64(protocol.FrameHeaderSize + int(padLen))
+				stillCurrent := p.upConn == conn
+				if stillCurrent {
+					if err != nil {
+						p.upConn = nil
+						p.upShaper = nil
+						p.upIsDuplex = false
+						p.upDraining = false
+					} else {
+						p.upBytes += int64(protocol.FrameHeaderSize + int(padLen))
+						p.upDraining = false
+					}
 				}
 				p.upMu.Unlock()
+				if err != nil {
+					_ = conn.Close()
+				}
 			}
 		}
 	}
