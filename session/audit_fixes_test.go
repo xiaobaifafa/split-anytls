@@ -99,13 +99,19 @@ func TestStreamCollisionFloodAndSessionOwnership(t *testing.T) {
 	// 第 3 条流触发 MaxStreamsPerSession=2 限额，必须收到 CmdRst(StreamID=3)
 	_ = protocol.WriteFrame(cConn, &protocol.Frame{Cmd: protocol.CmdOpenStream, StreamID: 3, Payload: addrBytes})
 
-	select {
-	case f := <-downCh:
-		if f.Cmd != protocol.CmdRst || f.StreamID != 3 {
-			t.Fatalf("expected CmdRst for stream 3, got cmd=%d stream=%d", f.Cmd, f.StreamID)
+	deadline := time.After(2 * time.Second)
+	foundStreamLimitRst := false
+	for !foundStreamLimitRst {
+		select {
+		case f := <-downCh:
+			if f.Cmd == protocol.CmdRst && f.StreamID == 3 {
+				foundStreamLimitRst = true
+			}
+			// OPEN_STREAM acceptance ACKs for streams 1 and 2 are expected
+			// before the quota rejection for stream 3.
+		case <-deadline:
+			t.Fatal("timed out waiting for stream limit CmdRst")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for stream limit CmdRst")
 	}
 
 	// 不同 UserHash 尝试复用同一 SessionID 必须被直接关闭

@@ -303,7 +303,12 @@ func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
 		if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID {
 			if mesh := m.mesh.Load(); mesh != nil {
 				if err := mesh.Forward(sess.id, sess.userHash, f); err != nil {
-					if f.StreamID != 0 {
+					// OPEN_STREAM delivery is confirmed end-to-end by the
+					// zero-delta WINDOW_UPDATE. A local RST here could race a
+					// partially delivered frame and reject a stream that the
+					// remote peer has already accepted; let the client retry
+					// the same StreamID instead.
+					if f.StreamID != 0 && f.Cmd != protocol.CmdOpenStream {
 						_ = sess.enqueueDownlink(&protocol.Frame{
 							Cmd:      protocol.CmdRst,
 							StreamID: f.StreamID,
@@ -608,6 +613,13 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 		}
 		if _, exists := s.streams[f.StreamID]; exists {
 			s.streamMu.Unlock()
+			// A retransmitted OPEN_STREAM uses the same StreamID. Re-ack it
+			// instead of silently dropping it when the original ACK was lost.
+			_ = s.enqueueDownlink(&protocol.Frame{
+				Cmd:      protocol.CmdWindowUpdate,
+				StreamID: f.StreamID,
+				Payload:  EncodeUint32(0),
+			})
 			return
 		}
 		if len(s.streams) >= s.mgr.cfg.MaxStreamsPerSession || !s.mgr.tryAcquireStreamQuota(s.userHash) {
@@ -618,6 +630,17 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 		s.streams[f.StreamID] = st
 		s.streamMu.Unlock()
 
+		// Zero-delta WINDOW_UPDATE is the OPEN_STREAM acceptance ACK. It is
+		// queued before dialing so the client can distinguish delivery from
+		// a successful local TCP write, including when the target is slow.
+		if err := s.enqueueDownlink(&protocol.Frame{
+			Cmd:      protocol.CmdWindowUpdate,
+			StreamID: f.StreamID,
+			Payload:  EncodeUint32(0),
+		}); err != nil {
+			s.closeStreamObj(st, true)
+			return
+		}
 		go s.openEgressStream(st, f.Payload)
 
 	case protocol.CmdData:
