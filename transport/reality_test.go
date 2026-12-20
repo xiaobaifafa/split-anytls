@@ -2,7 +2,11 @@ package transport
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
@@ -20,12 +24,13 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
+	"github.com/xiaobaifafa/split-anytls/protocol"
 	"golang.org/x/crypto/hkdf"
 )
 
 func realityTestCertificate(t *testing.T) tls.Certificate {
 	t.Helper()
-	key, err := ecdh.P256().GenerateKey(rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil { t.Fatal(err) }
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	if err != nil { t.Fatal(err) }
@@ -82,10 +87,75 @@ func realityTestDial(ctx context.Context, addr, serverName string, publicKey []b
 	authKey=make([]byte,32)
 	reader:=hkdf.New(sha512.New,shared,hello.Random[:20],[]byte("REALITY"))
 	if _,err=io.ReadFull(reader,authKey);err!=nil{return fail(err)}
-	block,err:=tlsCipherAES(authKey);if err!=nil{return fail(err)}
-	gcm,err:=newGCM(block);if err!=nil{return fail(err)}
+	block,err:=aes.NewCipher(authKey);if err!=nil{return fail(err)}
+	gcm,err:=cipher.NewGCM(block);if err!=nil{return fail(err)}
 	hello.SessionId=gcm.Seal(hello.SessionId[:0],hello.Random[20:],hello.SessionId[:16],hello.Raw)
 	copy(hello.Raw[39:],hello.SessionId)
 	if err:=u.HandshakeContext(ctx);err!=nil{return fail(err)}
 	return u,nil
+}
+
+func TestRealityServerHandshakeAgainstLoopbackTLS13Dest(t *testing.T) {
+	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil { t.Fatal(err) }
+	shortID := [8]byte{1,2,3,4}
+	shortHex := "01020304"
+	targetCert := realityTestCertificate(t)
+	target, err := tls.Listen("tcp","127.0.0.1:0",&tls.Config{
+		Certificates:[]tls.Certificate{targetCert},
+		MinVersion:tls.VersionTLS13,
+		MaxVersion:tls.VersionTLS13,
+	})
+	if err != nil { t.Fatal(err) }
+	defer target.Close()
+	go func(){
+		for {
+			conn,err:=target.Accept()
+			if err!=nil{return}
+			go func(c net.Conn){
+				defer c.Close()
+				tc,ok:=c.(*tls.Conn);if !ok{return}
+				if tc.Handshake()!=nil{return}
+				_,_=io.Copy(tc,tc)
+			}(conn)
+		}
+	}()
+
+	cfg,err:=BuildRealityServerConfig(protocol.RealityModeConfig{
+		Dest:target.Addr().String(),
+		ServerNames:[]string{"reality.test"},
+		PrivateKey:base64.RawURLEncoding.EncodeToString(serverKey.Bytes()),
+		ShortIDs:[]string{shortHex},
+	})
+	if err!=nil {t.Fatalf("BuildRealityServerConfig: %v",err)}
+	reality.DetectPostHandshakeRecordsLens(cfg)
+	listener,err:=net.Listen("tcp","127.0.0.1:0")
+	if err!=nil {t.Fatal(err)}
+	defer listener.Close()
+	serverDone:=make(chan error,1)
+	go func(){
+		raw,err:=listener.Accept()
+		if err!=nil {serverDone<-err;return}
+		defer raw.Close()
+		conn,err:=reality.Server(context.Background(),raw,cfg)
+		if err!=nil {serverDone<-err;return}
+		defer conn.Close()
+		buf:=make([]byte,64)
+		n,err:=conn.Read(buf)
+		if err==nil {_,err=conn.Write(buf[:n])}
+		serverDone<-err
+	}()
+
+	ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+	defer cancel()
+	client,err:=realityTestDial(ctx,listener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
+	if err!=nil {t.Fatalf("REALITY client handshake: %v",err)}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3*time.Second))
+	payload:=[]byte("offline-reality-tls13-loopback")
+	if _,err:=client.Write(payload);err!=nil {t.Fatalf("write through REALITY: %v",err)}
+	got:=make([]byte,len(payload))
+	if _,err:=io.ReadFull(client,got);err!=nil {t.Fatalf("read through REALITY: %v",err)}
+	if string(got)!=string(payload) {t.Fatalf("REALITY echo = %q, want %q",got,payload)}
+	select {case err:=<-serverDone: if err!=nil {t.Fatalf("REALITY server: %v",err)};case <-time.After(time.Second):t.Fatal("REALITY server did not finish echo")}
 }
