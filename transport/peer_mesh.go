@@ -251,12 +251,56 @@ func (m *PeerMesh) serveIncoming(conn net.Conn) {
 	}
 }
 
+func (m *PeerMesh) forwardOpenStreamFresh(sessionID [16]byte, userHash [16]byte, f *protocol.Frame) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if m.ctx.Err() != nil {
+			return net.ErrClosed
+		}
+		dialer := &net.Dialer{Timeout: 2 * time.Second}
+		conn, err := dialer.DialContext(m.ctx, "tcp", m.remoteAddr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		}
+		err = m.writeHandshake(conn)
+		if err == nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			err = m.writePrefixedFrame(conn, sessionID, userHash, f)
+		}
+		_ = conn.Close()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	if m.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	if lastErr == nil {
+		lastErr = errors.New("transport: failed to forward OPEN_STREAM to mesh peer")
+	}
+	return lastErr
+}
+
 func (m *PeerMesh) Forward(sessionID [16]byte, userHash [16]byte, f *protocol.Frame) error {
 	if m.ctx.Err() != nil {
 		return net.ErrClosed
 	}
 	if m.remoteAddr == "" {
 		return errors.New("transport: remote mesh peer not configured")
+	}
+	// OPEN_STREAM must not depend on a potentially half-open persistent shard.
+	// A fresh authenticated connection plus the end-to-end stream ACK makes
+	// delivery observable without changing the mesh or protocol wire format.
+	if f != nil && f.Cmd == protocol.CmdOpenStream {
+		return m.forwardOpenStreamFresh(sessionID, userHash, f)
 	}
 
 	shard := &m.shards[int(sessionID[0])%meshShardCount]
