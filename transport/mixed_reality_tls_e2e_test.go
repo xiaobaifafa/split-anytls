@@ -1,12 +1,23 @@
-package transport
+package transport_test
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"crypto/ecdh"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/base64"
+	"math/big"
 	"io"
 	"net"
 	"strconv"
@@ -16,7 +27,55 @@ import (
 	"github.com/xiaobaifafa/split-anytls/protocol"
 	"github.com/xiaobaifafa/split-anytls/session"
 	"github.com/xtls/reality"
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/crypto/hkdf"
+	transport "github.com/xiaobaifafa/split-anytls/transport"
 )
+
+
+func mixedTLSCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key,err:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);if err!=nil{t.Fatal(err)}
+	serial,err:=rand.Int(rand.Reader,new(big.Int).Lsh(big.NewInt(1),120));if err!=nil{t.Fatal(err)}
+	tmpl:=&x509.Certificate{SerialNumber:serial,Subject:pkix.Name{CommonName:"reality.test"},DNSNames:[]string{"reality.test"},NotBefore:time.Now().Add(-time.Minute),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature|x509.KeyUsageKeyEncipherment,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der,err:=x509.CreateCertificate(rand.Reader,tmpl,tmpl,&key.PublicKey,key);if err!=nil{t.Fatal(err)}
+	return tls.Certificate{Certificate:[][]byte{der},PrivateKey:key}
+}
+
+func mixedRealityDial(ctx context.Context,addr,serverName string,publicKey []byte,shortID [8]byte)(net.Conn,error){
+	raw,err:=(&net.Dialer{Timeout:3*time.Second}).DialContext(ctx,"tcp",addr);if err!=nil{return nil,err}
+	fail:=func(err error)(net.Conn,error){_=raw.Close();return nil,err}
+	var authKey []byte
+	cfg:=&utls.Config{ServerName:serverName,InsecureSkipVerify:true,MinVersion:tls.VersionTLS13,MaxVersion:tls.VersionTLS13,SessionTicketsDisabled:true,
+		VerifyPeerCertificate:func(rawCerts [][]byte,_ [][]*x509.Certificate)error{
+			if len(rawCerts)==0{return io.ErrUnexpectedEOF}
+			cert,err:=x509.ParseCertificate(rawCerts[0]);if err!=nil{return err}
+			pub,ok:=cert.PublicKey.(ed25519.PublicKey);if !ok{return io.ErrUnexpectedEOF}
+			mac:=hmac.New(sha512.New,authKey);_,_=mac.Write(pub)
+			if !hmac.Equal(cert.Signature,mac.Sum(nil)){return io.ErrUnexpectedEOF}
+			return nil
+		},
+	}
+	u:=utls.UClient(raw,cfg,utls.HelloChrome_Auto)
+	if err:=u.BuildHandshakeState();err!=nil{return fail(err)}
+	hello:=u.HandshakeState.Hello
+	if hello==nil||len(hello.Raw)<71||len(hello.Random)!=32{return fail(io.ErrUnexpectedEOF)}
+	hello.SessionId=make([]byte,32);copy(hello.Raw[39:],hello.SessionId)
+	hello.SessionId[0],hello.SessionId[1],hello.SessionId[2]=1,0,0
+	binary.BigEndian.PutUint32(hello.SessionId[4:8],uint32(time.Now().Unix()))
+	copy(hello.SessionId[8:16],shortID[:])
+	pub,err:=ecdh.X25519().NewPublicKey(publicKey);if err!=nil{return fail(err)}
+	share:=u.HandshakeState.State13.KeyShareKeys.Ecdhe;if share==nil{return fail(io.ErrUnexpectedEOF)}
+	shared,err:=share.ECDH(pub);if err!=nil{return fail(err)}
+	authKey=make([]byte,32);reader:=hkdf.New(sha256.New,shared,hello.Random[:20],[]byte("REALITY"))
+	if _,err:=io.ReadFull(reader,authKey);err!=nil{return fail(err)}
+	block,err:=aes.NewCipher(authKey);if err!=nil{return fail(err)}
+	gcm,err:=cipher.NewGCM(block);if err!=nil{return fail(err)}
+	hello.SessionId=gcm.Seal(hello.SessionId[:0],hello.Random[20:],hello.SessionId[:16],hello.Raw)
+	copy(hello.Raw[39:],hello.SessionId)
+	if err:=u.HandshakeContext(ctx);err!=nil{return fail(err)}
+	return u,nil
+}
 
 func reserveTCPAddr(t *testing.T) string {
 	t.Helper()
@@ -80,7 +139,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	if _,err:=rand.Read(sessionID[:]);err!=nil {t.Fatal(err)}
 
 	// REALITY camouflage destination: a local, self-signed TLS 1.3 server only.
-	fakeCert:=realityTestCertificate(t)
+	fakeCert:=mixedTLSCertificate(t)
 	fakeDest,err:=tls.Listen("tcp","127.0.0.1:0",&tls.Config{
 		Certificates:[]tls.Certificate{fakeCert},
 		MinVersion:tls.VersionTLS13,
@@ -116,7 +175,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	serverKey,err:=ecdh.X25519().GenerateKey(rand.Reader)
 	if err!=nil {t.Fatal(err)}
 	shortID:=[8]byte{1,2,3,4}
-	realityCfg,err:=BuildRealityServerConfig(protocol.RealityModeConfig{
+	realityCfg,err:=transport.BuildRealityServerConfig(protocol.RealityModeConfig{
 		Dest:fakeDest.Addr().String(),
 		ServerNames:[]string{"reality.test"},
 		PrivateKey:base64.RawURLEncoding.EncodeToString(serverKey.Bytes()),
@@ -155,7 +214,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 
 	secret:=[]byte("0123456789abcdef0123456789abcdef")
 	meshAddrA,meshAddrB:=reserveTCPAddr(t),reserveTCPAddr(t)
-	meshA,err:=NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
+	meshA,err:=transport.NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
 	meshB,err:=NewPeerMeshWithSecret(meshAddrB,meshAddrA,secret,mgrB.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
@@ -173,7 +232,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 			go func(c net.Conn){
 				rconn,err:=reality.Server(context.Background(),c,realityCfg)
 				if err!=nil{return}
-				auth,err:=PeekAuthOrFallbackScoped(rconn,"",usersA.LookupPSK,replayA.CheckAndRecordForUser)
+				auth,err:=transport.PeekAuthOrFallbackScoped(rconn,"",usersA.LookupPSK,replayA.CheckAndRecordForUser)
 				if err!=nil{return}
 				mgrA.HandleClientConn(rconn,auth)
 			}(raw)
@@ -202,7 +261,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	select {case role:=<-bAuth: if role!=protocol.RoleDown {t.Fatalf("PeerB role=%d",role)};case <-ctx.Done():t.Fatal("PeerB auth timeout")}
 	time.Sleep(20*time.Millisecond)
 
-	peerAClient,err:=realityTestDial(ctx,peerAListener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
+	peerAClient,err:=mixedRealityDial(ctx,peerAListener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
 	if err!=nil {t.Fatalf("PeerA REALITY dial: %v",err)}
 	defer peerAClient.Close()
 	writeTestAuth(t,peerAClient,psk,sessionID,protocol.RoleUp)
