@@ -33,6 +33,21 @@ func writeFull(w io.Writer, b []byte) error {
 	return nil
 }
 
+// armWriteCancellation interrupts a blocked socket write when either request
+// or client lifetime is cancelled, and waits for an in-flight callback on stop.
+func armWriteCancellation(ctx context.Context, conn net.Conn) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetWriteDeadline(time.Now())
+		close(done)
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
 type PeerEndpoint struct {
 	ID         PeerID
 	Addr       string
@@ -536,13 +551,18 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			dialed = true
 		}
 
-		_ = p.upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		conn := p.upConn
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		stopReqCancel := armWriteCancellation(reqCtx, conn)
+		stopClientCancel := armWriteCancellation(c.ctx, conn)
 		var wErr error
 		if noSplit {
-			wErr = p.upShaper.WriteShapedPacket(p.upConn, f)
+			wErr = p.upShaper.WriteShapedPacket(conn, f)
 		} else {
-			wErr = p.upShaper.WriteShaped(p.upConn, f)
+			wErr = p.upShaper.WriteShaped(conn, f)
 		}
+		stopReqCancel()
+		stopClientCancel()
 		if wErr != nil {
 			_ = p.upConn.Close()
 			p.upConn = nil
@@ -589,12 +609,16 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 		if p.upConn != nil && p.upIsDuplex && !p.upDraining && p.upShaper != nil {
 			conn := p.upConn
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			stopReqCancel := armWriteCancellation(reqCtx, conn)
+			stopClientCancel := armWriteCancellation(c.ctx, conn)
 			var err error
 			if noSplit {
 				err = p.upShaper.WriteShapedPacket(conn, f)
 			} else {
 				err = p.upShaper.WriteShaped(conn, f)
 			}
+			stopReqCancel()
+			stopClientCancel()
 			if err == nil {
 				p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 				p.upMu.Unlock()
