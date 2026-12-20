@@ -8,7 +8,10 @@ import (
 	"github.com/xiaobaifafa/split-anytls/protocol"
 )
 
-var ErrRingBufFull = errors.New("session: downlink ring buffer full")
+var (
+	ErrRingBufFull = errors.New("session: downlink ring buffer full")
+	ErrRingBufClosed = errors.New("session: downlink ring buffer closed")
+)
 
 // DownlinkRingBuffer 按单会话与全局双重字节预算约束下行续传缓冲
 type DownlinkRingBuffer struct {
@@ -22,6 +25,7 @@ type DownlinkRingBuffer struct {
 	hasAssigned  bool
 	lastAcked    uint32
 	hasAcked     bool
+	closed       bool
 	items        []*protocol.Frame
 }
 
@@ -52,6 +56,10 @@ func frameMemSize(f *protocol.Frame) int {
 func (r *DownlinkRingBuffer) Append(f *protocol.Frame) (uint32, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.closed {
+		return 0, ErrRingBufClosed
+	}
 
 	sz := frameMemSize(f)
 	if r.curBytes+sz > r.maxBytes {
@@ -134,14 +142,18 @@ func (r *DownlinkRingBuffer) AckAndClamp(ackSeq uint32) uint32 {
 // Clear 释放会话关闭时残留的全部缓冲字节，防止全局下行预算泄漏
 func (r *DownlinkRingBuffer) Clear() {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return
+	}
+	r.closed = true
 	freed := r.curBytes
 	for i := range r.items {
 		r.items[i] = nil
 	}
 	r.items = nil
 	r.curBytes = 0
-	r.mu.Unlock()
-
 	if r.globalCur != nil && freed > 0 {
 		r.globalCur.Add(-int64(freed))
 	}
