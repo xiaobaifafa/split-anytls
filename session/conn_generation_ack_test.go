@@ -13,8 +13,11 @@ func TestAckAndClampRejectsRollbackWithoutMovingRetainedFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := r.AckAndClamp(3); got != 3 { t.Fatalf("ack = %d, want 3", got) }
-	if got := r.AckAndClamp(2); got != 3 { t.Fatalf("rollback ack = %d, want clamped 3", got) }
+	if got,ok := r.ValidateAndAck(3); !ok || got != 3 { t.Fatalf("ack = (%d,%v), want (3,true)", got,ok) }
+	if _,ok := r.ValidateAndAck(2); ok { t.Fatal("rollback acknowledgement was accepted") }
+	if _,ok := r.ValidateAndAck(0); ok { t.Fatal("zero acknowledgement rollback was accepted after a confirmed watermark") }
+	if _,ok := r.ValidateAndAck(99); ok { t.Fatal("future acknowledgement was accepted") }
+	if got := r.AckAndClamp(2); got != 3 { t.Fatalf("legacy clamp ack = %d, want 3", got) }
 	frames := r.ReplayFrom(0)
 	if len(frames) != 1 || frames[0].Seq != 4 {
 		t.Fatalf("rollback moved retained window: replay = %+v, want only seq 4", frames)
@@ -34,7 +37,7 @@ func TestAckSequenceComparisonAcrossUint32Wrap(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		if _, err := r.Append(&protocol.Frame{Cmd: protocol.CmdData}); err != nil { t.Fatal(err) }
 	}
-	if got := r.AckAndClamp(1); got != 1 { t.Fatalf("wrapped ack = %d, want 1", got) }
+	if got,ok := r.ValidateAndAck(1); !ok || got != 1 { t.Fatalf("wrapped ack = (%d,%v), want (1,true)", got,ok) }
 	frames := r.ReplayFrom(1)
 	if len(frames) != 0 { t.Fatalf("frames after wrapped ack = %+v, want none", frames) }
 }
