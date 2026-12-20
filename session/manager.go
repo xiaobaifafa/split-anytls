@@ -292,7 +292,7 @@ func (s *Session) attachUplink(conn net.Conn) {
 	if old != nil { _ = old.Close() }
 	defer func() {
 		s.upMu.Lock()
-		if s.upGen == gen && s.upConn == conn { s.upConn = nil }
+		if s.upGen == gen { s.upConn = nil }
 		s.upMu.Unlock()
 		_ = conn.Close()
 	}()
@@ -571,7 +571,7 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 
 	defer func() {
 		s.downMu.Lock()
-		if s.downGen == gen && s.downConn == conn { s.downConn, s.downCancel = nil, nil }
+		if s.downGen == gen { s.downConn, s.downCancel = nil, nil }
 		s.downMu.Unlock()
 		cancel()
 		_ = conn.Close()
@@ -895,6 +895,10 @@ func (s *Session) closeAll() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
+	s.upMu.Lock()
+	if s.upConn != nil { _ = s.upConn.Close(); s.upConn = nil }
+	s.upMu.Unlock()
+
 	s.downMu.Lock()
 	if s.downCancel != nil {
 		s.downCancel()
