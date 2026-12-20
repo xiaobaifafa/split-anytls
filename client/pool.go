@@ -833,12 +833,14 @@ func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string
 	if lastErr == nil {
 		lastErr = errors.New("client: OPEN_STREAM was not acknowledged")
 	}
-	if ctx.Err() == nil && c.ctx.Err() == nil {
-		_, _ = c.sendUplink(ctx, uplink, &protocol.Frame{
+	if c.ctx.Err() == nil {
+		cleanupCtx, cancel := context.WithTimeout(c.ctx, time.Second)
+		_, _ = c.sendUplink(cleanupCtx, uplink, &protocol.Frame{
 			Cmd:        protocol.CmdRst,
 			TargetPeer: uint8(egress),
 			StreamID:   id,
 		}, true)
+		cancel()
 	}
 	st.closeRemote(lastErr)
 	return nil, 0, 0, lastErr
