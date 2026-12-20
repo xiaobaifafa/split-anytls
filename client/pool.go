@@ -79,6 +79,9 @@ type SplitClient struct {
 	cfg          ClientConfig
 	policy       *protocol.SplitPolicy
 	userHash     [16]byte
+	sessionMu   sync.RWMutex
+	ackResetMu  sync.Mutex
+	sessionEpoch atomic.Uint64
 	sessionID    [16]byte
 	sched        *PeerScheduler
 	nextStreamID atomic.Uint32
@@ -329,6 +332,15 @@ func (p *peerChannel) triggerRoleRefresh() {
 }
 
 func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint8, lastAckSeq uint32) (net.Conn, error) {
+	conn, _, err := c.dialTLSWithEpoch(reqCtx, ep, role, lastAckSeq)
+	return conn, err
+}
+
+func (c *SplitClient) dialTLSWithEpoch(reqCtx context.Context, ep PeerEndpoint, role uint8, lastAckSeq uint32) (net.Conn, uint64, error) {
+	// Keep the session identity stable through the complete dial and AuthHeader write.
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	epoch := c.sessionEpoch.Load()
 	dialCtx := c.ctx
 	if reqCtx != nil && reqCtx != c.ctx {
 		var cancel context.CancelFunc
@@ -343,13 +355,13 @@ func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint
 	conn, err := DialPeerConn(dialCtx, ep, c.cfg.Fingerprint, c.cfg.TLSInsecure, c.cfg.PeerDialer)
 	if err != nil {
 		if reqCtx != nil && reqCtx.Err() != nil {
-			return nil, reqCtx.Err()
+			return nil, epoch, reqCtx.Err()
 		}
-		return nil, err
+		return nil, epoch, err
 	}
 	if err := dialCtx.Err(); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, epoch, err
 	}
 
 	var nonce [16]byte
@@ -371,17 +383,101 @@ func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint
 	if authErr != nil {
 		_ = conn.Close()
 		if dialCtx.Err() != nil {
-			return nil, dialCtx.Err()
+			return nil, epoch, dialCtx.Err()
 		}
-		return nil, authErr
+		return nil, epoch, authErr
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
-	return conn, nil
+	return conn, epoch, nil
+}
+
+const (
+	staleAckFastCloseWindow = time.Second
+	staleAckCloseThreshold  = 2
+)
+
+func isFastPeerClose(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	// Error text varies by operating system (for example, ECONNRESET on
+	// Unix and "forcibly closed" on Windows), so classify common reset forms
+	// without depending on platform-specific syscall constants.
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "connection aborted") ||
+		strings.Contains(msg, "forcibly closed") ||
+		strings.Contains(msg, "broken pipe")
+}
+
+// resetSessionState rotates the protocol session identity and retires all
+// streams and transports tied to the server's lost in-memory session state.
+func (c *SplitClient) resetSessionState(expectedEpoch uint64) bool {
+	if c.ctx.Err() != nil {
+		return false
+	}
+	var next [16]byte
+	if _, err := rand.Read(next[:]); err != nil {
+		return false
+	}
+
+	c.ackResetMu.Lock()
+	c.sessionMu.Lock()
+	if c.sessionEpoch.Load() != expectedEpoch {
+		c.sessionMu.Unlock()
+		c.ackResetMu.Unlock()
+		return false
+	}
+	c.sessionID = next
+	c.sessionEpoch.Add(1)
+	for _, p := range c.peers {
+		p.lastRecvSeq.Store(0)
+		p.lastAckedSeq.Store(0)
+	}
+	c.sessionMu.Unlock()
+	c.ackResetMu.Unlock()
+
+	c.streamMu.Lock()
+	streams := make([]*ClientStream, 0, len(c.streams))
+	for id, st := range c.streams {
+		streams = append(streams, st)
+		delete(c.streams, id)
+	}
+	c.streamMu.Unlock()
+	for _, st := range streams {
+		st.closeRemote(net.ErrClosed)
+	}
+
+	for _, p := range c.peers {
+		p.connMu.Lock()
+		active := p.activeConn
+		p.activeConn = nil
+		p.activeRole = 0
+		p.activeGen = 0
+		p.connMu.Unlock()
+
+		p.upMu.Lock()
+		up := p.upConn
+		p.upConn = nil
+		p.upShaper = nil
+		p.upIsDuplex = false
+		p.upDraining = false
+		p.upMu.Unlock()
+
+		if active != nil {
+			_ = active.Close()
+		}
+		if up != nil && up != active {
+			_ = up.Close()
+		}
+	}
+	return true
 }
 
 func (c *SplitClient) downlinkLoop(p *peerChannel) {
 	defer c.wg.Done()
 	backoff := 150 * time.Millisecond
+	staleAckRejects := 0
 
 	for {
 		if c.ctx.Err() != nil {
@@ -393,7 +489,7 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			role = protocol.RoleDuplex
 		}
 		lastSeq := p.lastRecvSeq.Load()
-		conn, err := c.dialTLS(c.ctx, p.ep, role, lastSeq)
+		conn, connEpoch, err := c.dialTLSWithEpoch(c.ctx, p.ep, role, lastSeq)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return
@@ -413,9 +509,16 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 		backoff = 150 * time.Millisecond
 		gen := p.nextGen.Add(1)
 
+		c.sessionMu.RLock()
+		if c.sessionEpoch.Load() != connEpoch {
+			c.sessionMu.RUnlock()
+			_ = conn.Close()
+			continue
+		}
 		p.connMu.Lock()
 		if p.closed || c.ctx.Err() != nil {
 			p.connMu.Unlock()
+			c.sessionMu.RUnlock()
 			_ = conn.Close()
 			return
 		}
@@ -424,11 +527,12 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 		p.activeGen = gen
 		p.connMu.Unlock()
 
+		var oldUp net.Conn
 		if role == protocol.RoleDuplex {
-			var oldUp net.Conn
 			p.upMu.Lock()
 			if p.upClosed || c.ctx.Err() != nil {
 				p.upMu.Unlock()
+				c.sessionMu.RUnlock()
 				_ = conn.Close()
 				return
 			}
@@ -446,15 +550,18 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			close(p.duplexWaitCh)
 			p.duplexWaitCh = make(chan struct{})
 			p.upMu.Unlock()
+		}
+		c.sessionMu.RUnlock()
 
-			if oldUp != nil {
-				drainAndCloseConn(c.ctx, oldUp)
-			}
+		if oldUp != nil {
+			drainAndCloseConn(c.ctx, oldUp)
 		}
 
 		c.setPeerAlive(p.ep.ID, true)
 
 		connStart := time.Now()
+		receivedFrame := false
+		sessionReset := false
 		downRotateBytes := c.policy.Rotation.DownRotateBytesRange.Sample()
 		downRotateDur := time.Duration(c.policy.Rotation.DownRotateSecRange.Sample()) * time.Second
 		idleRotateDur := time.Duration(c.policy.Rotation.IdleRotateSecRange.Sample()) * time.Second
@@ -481,25 +588,53 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			_ = conn.SetReadDeadline(time.Now().Add(wait))
 			f, err := protocol.ReadFrame(conn)
 			if err != nil {
-				if role == protocol.RoleDuplex {
-					if p.hasActiveDuplex(conn, gen) {
+				_, timedOut := err.(net.Error)
+				isTimeout := timedOut && err.(net.Error).Timeout()
+				fastStaleAckClose := !receivedFrame && lastSeq > 0 &&
+					time.Since(connStart) <= staleAckFastCloseWindow && isFastPeerClose(err)
+				if c.sessionEpoch.Load() == connEpoch {
+					if role == protocol.RoleDuplex {
+						if p.hasActiveDuplex(conn, gen) {
+							if receivedFrame || isTimeout {
+								c.sendAckForPeer(p)
+							}
+							p.drainDuplexConn(conn, gen)
+						}
+					} else if isTimeout {
 						c.sendAckForPeer(p)
 					}
-					p.drainDuplexConn(conn, gen)
-				} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					c.sendAckForPeer(p)
+
+					if fastStaleAckClose {
+						staleAckRejects++
+						if staleAckRejects >= staleAckCloseThreshold && c.resetSessionState(connEpoch) {
+							sessionReset = true
+							staleAckRejects = 0
+						}
+					} else if !receivedFrame {
+						staleAckRejects = 0
+					}
 				}
 				break
 			}
 
+			c.sessionMu.RLock()
+			if c.sessionEpoch.Load() != connEpoch {
+				c.sessionMu.RUnlock()
+				break
+			}
+			receivedFrame = true
+			staleAckRejects = 0
+
 			if f.Seq != 0 {
 				cur := p.lastRecvSeq.Load()
 				if cur != 0 && (f.Seq == cur || int32(f.Seq-cur) < 0) {
+					c.sessionMu.RUnlock()
 					continue
 				}
 				p.lastRecvSeq.Store(f.Seq)
 				unackedCount++
 			}
+			c.sessionMu.RUnlock()
 
 			recvBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 			c.dispatchDownlinkFrame(f)
@@ -542,6 +677,9 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			p.upMu.Unlock()
 		}
 		_ = conn.Close()
+		if sessionReset {
+			continue
+		}
 	}
 }
 
@@ -801,6 +939,8 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 }
 
 func (c *SplitClient) sendAckForPeer(egress *peerChannel) {
+	c.ackResetMu.Lock()
+	defer c.ackResetMu.Unlock()
 	if c.ctx.Err() != nil {
 		return
 	}

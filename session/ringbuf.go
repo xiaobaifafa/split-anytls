@@ -101,30 +101,40 @@ func (r *DownlinkRingBuffer) AckAndClamp(ackSeq uint32) uint32 {
 // watermark, point beyond the last assigned sequence, or precede the retained
 // window. Sequence comparisons are wrap-safe through seqAfter.
 func (r *DownlinkRingBuffer) ValidateAndAck(ackSeq uint32) (uint32, bool) {
+	seq, ok, _ := r.ValidateAndAckDetailed(ackSeq)
+	return seq, ok
+}
+
+// ValidateAndAckDetailed also returns a stable diagnostic reason when an ACK
+// cannot be applied. The reason is empty for accepted acknowledgements.
+func (r *DownlinkRingBuffer) ValidateAndAckDetailed(ackSeq uint32) (uint32, bool, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if !r.hasAssigned {
-		return 0, ackSeq == 0
+		if ackSeq != 0 {
+			return 0, false, "no_downlink_frames_assigned"
+		}
+		return 0, true, ""
 	}
 	if ackSeq == 0 {
 		if r.hasAcked {
-			return r.lastAcked, false
+			return r.lastAcked, false, "ack_rollback_to_zero"
 		}
-		return 0, true
+		return 0, true, ""
 	}
 	if seqAfter(ackSeq, r.lastAssigned) {
-		return r.lastAcked, false
+		return r.lastAcked, false, "ack_beyond_last_assigned"
 	}
 	if r.hasAcked {
 		if ackSeq == r.lastAcked {
-			return r.lastAcked, true
+			return r.lastAcked, true, ""
 		}
 		if !seqAfter(ackSeq, r.lastAcked) {
-			return r.lastAcked, false
+			return r.lastAcked, false, "ack_rollback"
 		}
 	} else if len(r.items) > 0 && seqAfter(r.items[0].Seq, ackSeq) {
-		return 0, false
+		return 0, false, "ack_before_retained_window"
 	}
 
 	freed := 0
@@ -146,7 +156,7 @@ func (r *DownlinkRingBuffer) ValidateAndAck(ackSeq uint32) (uint32, bool) {
 	}
 	r.lastAcked = ackSeq
 	r.hasAcked = true
-	return ackSeq, true
+	return ackSeq, true, ""
 }
 
 // Clear 释放会话关闭时残留的全部缓冲字节，防止全局下行预算泄漏

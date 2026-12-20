@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -31,6 +32,7 @@ const (
 
 type TrafficCallback func(userHash [16]byte, upBytes, downBytes int64)
 type AuthCallback func(auth *protocol.AuthHeader)
+type InvalidDownlinkAckCallback func(sessionID, userHash [16]byte, lastAckSeq uint32, reason string)
 
 type ManagerConfig struct {
 	LocalPeerID           uint8
@@ -49,6 +51,7 @@ type ManagerConfig struct {
 	MaxConcurrentDials    int
 	OnTraffic             TrafficCallback
 	OnAuth                AuthCallback
+	OnInvalidDownlinkAck  InvalidDownlinkAckCallback
 }
 
 type Manager struct {
@@ -559,9 +562,14 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		_ = conn.Close()
 		return
 	}
-	sentSeq, validAck := s.ringBuf.ValidateAndAck(lastAckSeq)
+	sentSeq, validAck, rejectReason := s.ringBuf.ValidateAndAckDetailed(lastAckSeq)
 	if !validAck {
 		s.downMu.Unlock()
+		if s.mgr.cfg.OnInvalidDownlinkAck != nil {
+			s.mgr.cfg.OnInvalidDownlinkAck(s.id, s.userHash, lastAckSeq, rejectReason)
+		} else {
+			log.Printf("session: rejected downlink attach session_id=%x user_hash=%x lastAckSeq=%d reason=%s", s.id, s.userHash, lastAckSeq, rejectReason)
+		}
 		cancel()
 		_ = conn.Close()
 		return
