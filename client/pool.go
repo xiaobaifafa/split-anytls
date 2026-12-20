@@ -292,7 +292,8 @@ func (p *peerChannel) hasActiveDuplex(conn net.Conn, gen uint64) bool {
 
 func (p *peerChannel) drainDuplexConn(conn net.Conn, gen uint64) {
 	p.upMu.Lock()
-	if p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining {
+	detached := p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining
+	if detached {
 		p.upDraining = true
 		p.upConn = nil
 		p.upShaper = nil
@@ -300,8 +301,10 @@ func (p *peerChannel) drainDuplexConn(conn net.Conn, gen uint64) {
 		p.upDraining = false
 	}
 	p.upMu.Unlock()
-	// Drain is best-effort and bounded; never perform socket I/O under upMu.
-	drainAndCloseConn(p.client.ctx, conn)
+	if detached {
+		// Drain is best-effort and bounded; never perform socket I/O under upMu.
+		drainAndCloseConn(p.client.ctx, conn)
+	}
 }
 
 func (p *peerChannel) triggerRoleRefresh() {
@@ -829,6 +832,69 @@ func (c *SplitClient) ackFlushLoop() {
 			}
 		case <-c.ctx.Done():
 			return
+		}
+	}
+}
+
+func (c *SplitClient) uplinkMaintenanceLoop() {
+	defer c.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case now := <-ticker.C:
+			for _, p := range c.peers {
+				p.upMu.Lock()
+				if p.upClosed || p.upConn == nil || p.upDraining {
+					p.upMu.Unlock()
+					continue
+				}
+				conn := p.upConn
+				rotate := !p.upIsDuplex &&
+					(p.upBytes >= p.upRotateBytes ||
+						now.Sub(p.upCreated) >= p.upRotateDur ||
+						(!p.upLastData.IsZero() && now.Sub(p.upLastData) >= p.upIdleDur))
+				if rotate {
+					p.upConn = nil
+					p.upShaper = nil
+					p.upMu.Unlock()
+					drainAndCloseConn(c.ctx, conn)
+					continue
+				}
+
+				keepalive := c.policy.KeepalivePad.IsEnabled() &&
+					!p.upNextKeepalive.IsZero() && !now.Before(p.upNextKeepalive)
+				var padLen uint16
+				if keepalive {
+					padLen = uint16(c.policy.KeepalivePad.BytesRange.Sample())
+					p.upNextKeepalive = now.Add(c.sampleKeepaliveInterval())
+				}
+				p.upMu.Unlock()
+
+				if !keepalive {
+					continue
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				stopCancel := armWriteCancellation(c.ctx, conn)
+				err := protocol.WriteFrame(conn, &protocol.Frame{
+					Cmd:        protocol.CmdPaddingSync,
+					TargetPeer: protocol.PeerLocal,
+					PadLen:     padLen,
+				})
+				stopCancel()
+				if err != nil {
+					p.invalidateUpConnIf(conn)
+					continue
+				}
+				p.upMu.Lock()
+				if p.upConn == conn {
+					p.upBytes += int64(protocol.FrameHeaderSize + int(padLen))
+				}
+				p.upMu.Unlock()
+			}
 		}
 	}
 }
