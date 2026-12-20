@@ -213,7 +213,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 
 	secret:=[]byte("0123456789abcdef0123456789abcdef")
 	meshAddrA,meshAddrB:=reserveTCPAddr(t),reserveTCPAddr(t)
-	meshA,err:=transport.NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
+	meshA,err:=transport.transport.NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
 	meshB,err:=NewPeerMeshWithSecret(meshAddrB,meshAddrA,secret,mgrB.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
