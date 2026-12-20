@@ -107,6 +107,7 @@ func TestOpenStreamSilentWriteReturnsConnForAckTimeoutRetirement(t *testing.T) {
 		ep:       PeerEndpoint{ID: PeerA},
 		upConn:   silent,
 		upShaper: protocol.NewShaper(protocol.DefaultPaddingProfile()),
+		upCreated: time.Now(),
 	}
 	sched := &PeerScheduler{}
 	sched.SetPeerAlive(PeerA, true)
