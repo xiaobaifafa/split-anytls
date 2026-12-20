@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - name: Go Mod Tidy
+      - name: Go Mod Tidy (locked dependency verification)
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
