@@ -455,7 +455,7 @@ func (c *SplitClient) dispatchDownlinkFrame(f *protocol.Frame) {
 
 func (c *SplitClient) sendUplink(reqCtx context.Context, uplinkID PeerID, f *protocol.Frame, noSplit bool) (bool, error) {
 	attempted, err, _ := c.sendUplinkWithConn(reqCtx, uplinkID, f, noSplit)
-	return attempted, err, conn
+	return attempted, err
 }
 
 func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID, f *protocol.Frame, noSplit bool) (bool, error, net.Conn) {
@@ -473,7 +473,7 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 	if c.sched.IsSinglePeer(uplinkID) {
 		attempted, err, conn := c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
 		if !errors.Is(err, errModeSwitched) {
-			return attempted, err
+			return attempted, err, conn
 		}
 	}
 
@@ -482,7 +482,7 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			return false, c.ctx.Err(), nil
 		}
 		if err := reqCtx.Err(); err != nil {
-			return false, err
+			return false, err, nil
 		}
 		if c.sched.IsSinglePeer(uplinkID) {
 			return c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
@@ -499,7 +499,7 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			case <-reqCtx.Done():
 				return false, reqCtx.Err(), nil
 			case <-c.ctx.Done():
-				return false, c.ctx.Err()
+				return false, c.ctx.Err(), nil
 			case <-time.After(15 * time.Millisecond):
 			}
 			continue
@@ -518,17 +518,16 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			p.upMu.Unlock()
 			conn, err := c.dialTLS(reqCtx, p.ep, protocol.RoleUp, 0)
 			if err != nil {
-				// 仅在非单次请求主动取消时才标记节点离线
 				if c.ctx.Err() == nil && reqCtx.Err() == nil {
 					c.setPeerAlive(uplinkID, false)
 				}
-				return false, err
+				return false, err, nil
 			}
 			p.upMu.Lock()
 			if p.upClosed || c.ctx.Err() != nil {
 				p.upMu.Unlock()
 				_ = conn.Close()
-				return false, net.ErrClosed
+				return false, net.ErrClosed, nil
 			}
 			if p.upConn != nil {
 				p.upMu.Unlock()
@@ -560,13 +559,14 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			p.upMu.Unlock()
 			continue
 		}
+		conn := p.upConn
 		p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 		p.upMu.Unlock()
 
 		if dialed {
 			c.setPeerAlive(uplinkID, true)
 		}
-		return true, nil, p.upConn
+		return true, nil, conn
 	}
 
 	if c.ctx.Err() == nil && reqCtx.Err() == nil {
@@ -599,19 +599,20 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 			return false, net.ErrClosed, nil
 		}
 		if p.upConn != nil && p.upIsDuplex && !p.upDraining && p.upShaper != nil {
-			_ = p.upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			conn := p.upConn
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			var err error
 			if noSplit {
-				err = p.upShaper.WriteShapedPacket(p.upConn, f)
+				err = p.upShaper.WriteShapedPacket(conn, f)
 			} else {
-				err = p.upShaper.WriteShaped(p.upConn, f)
+				err = p.upShaper.WriteShaped(conn, f)
 			}
 			if err == nil {
 				p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 				p.upMu.Unlock()
-				return true, nil, p.upConn
+				return true, nil, conn
 			}
-			_ = p.upConn.Close()
+			_ = conn.Close()
 			p.upConn = nil
 			p.upShaper = nil
 			p.upIsDuplex = false
@@ -624,9 +625,9 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 			}
 			select {
 			case <-c.ctx.Done():
-				return true, c.ctx.Err()
+				return true, c.ctx.Err(), nil
 			case <-reqCtx.Done():
-				return true, reqCtx.Err()
+				return true, reqCtx.Err(), nil
 			case <-waitCh:
 			case <-time.After(30 * time.Millisecond):
 			}
@@ -640,9 +641,9 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 		}
 		select {
 		case <-c.ctx.Done():
-			return false, c.ctx.Err()
+			return false, c.ctx.Err(), nil
 		case <-reqCtx.Done():
-			return false, reqCtx.Err()
+			return false, reqCtx.Err(), nil
 		case <-waitCh:
 		case <-time.After(30 * time.Millisecond):
 		}
