@@ -213,9 +213,9 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 
 	secret:=[]byte("0123456789abcdef0123456789abcdef")
 	meshAddrA,meshAddrB:=reserveTCPAddr(t),reserveTCPAddr(t)
-	meshA,err:=transport.transport.NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
+	meshA,err:=transport.NewPeerMeshWithSecret(meshAddrA,meshAddrB,secret,mgrA.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
-	meshB,err:=NewPeerMeshWithSecret(meshAddrB,meshAddrA,secret,mgrB.HandleMeshFrame)
+	meshB,err:=transport.NewPeerMeshWithSecret(meshAddrB,meshAddrA,secret,mgrB.HandleMeshFrame)
 	if err!=nil {t.Fatal(err)}
 	mgrA.SetMesh(meshA)
 	mgrB.SetMesh(meshB)
@@ -242,7 +242,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 			c,err:=peerBListener.Accept()
 			if err!=nil{return}
 			go func(conn net.Conn){
-				auth,err:=PeekAuthOrFallbackScoped(conn,"",usersB.LookupPSK,replayB.CheckAndRecordForUser)
+				auth,err:=transport.PeekAuthOrFallbackScoped(conn,"",usersB.LookupPSK,replayB.CheckAndRecordForUser)
 				if err!=nil {_=conn.Close();return}
 				mgrB.HandleClientConn(conn,auth)
 			}(c)
