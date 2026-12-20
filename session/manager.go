@@ -282,10 +282,9 @@ func (m *Manager) HandleMeshFrame(sessionID, userHash [16]byte, f *protocol.Fram
 
 // attachUplink fences readers with a monotonically increasing connection generation.
 func (s *Session) attachUplink(conn net.Conn) {
-	if s.closed.Load() { _ = conn.Close(); return }
-	gen := s.connGen.Add(1)
 	s.upMu.Lock()
 	if s.closed.Load() { s.upMu.Unlock(); _ = conn.Close(); return }
+	gen := s.connGen.Add(1)
 	old := s.upConn
 	s.upConn, s.upGen = conn, gen
 	s.upMu.Unlock()
