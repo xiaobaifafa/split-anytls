@@ -258,16 +258,14 @@ func (m *Manager) HandleClientConn(conn net.Conn, auth *protocol.AuthHeader) {
 
 	switch auth.Role {
 	case protocol.RoleUp:
-		defer conn.Close()
-		m.readUplinkLoop(conn, sess)
+		sess.attachUplink(conn)
 
 	case protocol.RoleDown:
 		sess.attachDownlink(conn, auth.LastAckSeq)
 
 	case protocol.RoleDuplex:
 		go sess.attachDownlink(conn, auth.LastAckSeq)
-		defer conn.Close()
-		m.readUplinkLoop(conn, sess)
+		sess.attachUplink(conn)
 
 	default:
 		_ = conn.Close()
@@ -280,6 +278,24 @@ func (m *Manager) HandleMeshFrame(sessionID, userHash [16]byte, f *protocol.Fram
 		return
 	}
 	sess.processLocalUplinkFrame(f)
+}
+
+// attachUplink fences readers with a monotonically increasing connection generation.
+func (s *Session) attachUplink(conn net.Conn) {
+	s.upMu.Lock()
+	if s.closed.Load() { s.upMu.Unlock(); _ = conn.Close(); return }
+	gen := s.connGen.Add(1)
+	old := s.upConn
+	s.upConn, s.upGen = conn, gen
+	s.upMu.Unlock()
+	if old != nil { _ = old.Close() }
+	defer func() {
+		s.upMu.Lock()
+		if s.upGen == gen { s.upConn = nil }
+		s.upMu.Unlock()
+		_ = conn.Close()
+	}()
+	s.mgr.readUplinkLoop(conn, s)
 }
 
 func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
@@ -381,9 +397,16 @@ type Session struct {
 	ringBuf    *DownlinkRingBuffer
 	downNotify chan struct{}
 
+	connGen atomic.Uint64
+
+	upMu   sync.Mutex
+	upConn net.Conn
+	upGen  uint64
+
 	downMu     sync.Mutex
 	downCancel context.CancelFunc
 	downConn   net.Conn
+	downGen    uint64
 
 	streamMu sync.Mutex
 	streams  map[uint32]*egressStream
@@ -527,8 +550,6 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		return
 	}
 	s.touch()
-	sentSeq := s.ringBuf.AckAndClamp(lastAckSeq)
-
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.downMu.Lock()
@@ -538,17 +559,24 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		_ = conn.Close()
 		return
 	}
-	if s.downCancel != nil {
-		s.downCancel()
+	sentSeq, validAck := s.ringBuf.ValidateAndAck(lastAckSeq)
+	if !validAck {
+		s.downMu.Unlock()
+		cancel()
+		_ = conn.Close()
+		return
 	}
-	if s.downConn != nil {
-		_ = s.downConn.Close()
-	}
-	s.downCancel = cancel
-	s.downConn = conn
+	gen := s.connGen.Add(1)
+	oldConn, oldCancel := s.downConn, s.downCancel
+	s.downGen, s.downCancel, s.downConn = gen, cancel, conn
 	s.downMu.Unlock()
+	if oldCancel != nil { oldCancel() }
+	if oldConn != nil { _ = oldConn.Close() }
 
 	defer func() {
+		s.downMu.Lock()
+		if s.downGen == gen { s.downConn, s.downCancel = nil, nil }
+		s.downMu.Unlock()
 		cancel()
 		_ = conn.Close()
 	}()
@@ -603,8 +631,14 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 	}
 	switch f.Cmd {
 	case protocol.CmdAckSeq:
-		if ack, err := DecodeUint32(f.Payload); err == nil {
-			s.ringBuf.Ack(ack)
+		ack, err := DecodeUint32(f.Payload)
+		if err != nil {
+			s.closeAll()
+			return
+		}
+		if _, ok := s.ringBuf.ValidateAndAck(ack); !ok {
+			s.closeAll()
+			return
 		}
 
 	case protocol.CmdOpenStream:
@@ -871,6 +905,10 @@ func (s *Session) closeAll() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
+	s.upMu.Lock()
+	if s.upConn != nil { _ = s.upConn.Close(); s.upConn = nil }
+	s.upMu.Unlock()
+
 	s.downMu.Lock()
 	if s.downCancel != nil {
 		s.downCancel()

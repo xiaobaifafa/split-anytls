@@ -7,11 +7,14 @@ import (
 	"errors"
 	"io"
 	"sync"
+
+	"golang.org/x/crypto/hkdf"
 	"time"
 )
 
 const (
-	VersionV1       uint8 = 0x01
+	VersionV2       uint8 = 0x02
+	VersionV1       uint8 = VersionV2
 	AuthHeaderSize        = 80
 	FrameHeaderSize       = 14
 	MaxPayloadSize        = 32768
@@ -70,6 +73,14 @@ type AuthHeader struct {
 	AuthTag    [16]byte
 }
 
+func deriveSessionKey(psk []byte, sessionID [16]byte) ([]byte, error) {
+	if len(psk) == 0 || sessionID == ([16]byte{}) { return nil, ErrInvalidAuth }
+	key := make([]byte, 32)
+	r := hkdf.New(sha256.New, psk, sessionID[:], []byte("split-anytls/protocol-v2/session-key"))
+	if _, err := io.ReadFull(r, key); err != nil { return nil, err }
+	return key, nil
+}
+
 func (h *AuthHeader) Encode(psk []byte) [AuthHeaderSize]byte {
 	var buf [AuthHeaderSize]byte
 	copy(buf[0:16], h.UserHash[:])
@@ -81,7 +92,9 @@ func (h *AuthHeader) Encode(psk []byte) [AuthHeaderSize]byte {
 	binary.BigEndian.PutUint16(buf[58:60], h.Flags)
 	binary.BigEndian.PutUint32(buf[60:64], h.LastAckSeq)
 
-	mac := hmac.New(sha256.New, psk)
+	key, err := deriveSessionKey(psk, h.SessionID)
+	if err != nil { return buf }
+	mac := hmac.New(sha256.New, key)
 	mac.Write(buf[0:64])
 	copy(buf[64:80], mac.Sum(nil)[:16])
 	copy(h.AuthTag[:], buf[64:80])
@@ -112,7 +125,7 @@ func DecodeAndVerifyAuthScoped(
 	if len(raw) != AuthHeaderSize {
 		return nil, ErrInvalidAuthLen
 	}
-	if raw[57] != VersionV1 {
+	if raw[57] != VersionV2 {
 		return nil, ErrUnsupportedVer
 	}
 	role := raw[56]
@@ -140,7 +153,9 @@ func DecodeAndVerifyAuthScoped(
 		return nil, ErrInvalidAuth
 	}
 
-	mac := hmac.New(sha256.New, psk)
+	key, err := deriveSessionKey(psk, sessionID)
+	if err != nil { return nil, ErrInvalidAuth }
+	mac := hmac.New(sha256.New, key)
 	mac.Write(raw[0:64])
 	expected := mac.Sum(nil)[:16]
 	if !hmac.Equal(authTag[:], expected) {

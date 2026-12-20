@@ -1,6 +1,6 @@
-# Split-AnyTLS v1 Wire Specification (Frozen)
+# Split-AnyTLS v2 Wire Specification
 
-版本：`v1` (`0x01`)
+版本：`v2` (`0x02`)，不兼容 v1；客户端与服务端必须同步升级。80 字节 AuthHeader 布局不变，但认证标签算法已变更。
 架构：双活对等上下行分离（Dual-Active Split Uplink/Downlink）+ 动态首窗流量整形 + 无痕回落
 
 ## 1. 传输前提
@@ -14,12 +14,12 @@
 - `24..39` (16B): `Nonce` (`120s` 滑动防重放表)
 - `40..55` (16B): `SessionID` (跨 A/B 全局逻辑会话标识)
 - `56` (1B): `Role` (`0x01`=UP, `0x02`=DOWN, `0x03`=DUPLEX)
-- `57` (1B): `Version` (`0x01`)
+- `57` (1B): `Version` (`0x02`)
 - `58..59` (2B): `Flags`
 - `60..63` (4B): `LastAckSeq` (换链/切网零丢包续传序号)
-- `64..79` (16B): `AuthTag` = `HMAC-SHA256(UserPSK, Header[0:64])[:16]`
+- `64..79` (16B): `AuthTag` = `HMAC-SHA256(sessionKey, Header[0:64])[:16]`，截断 16 字节。`sessionKey = HKDF-SHA256(IKM=UserPSK, salt=SessionID, info="split-anytls/protocol-v2/session-key", L=32)`。完整 `Header[0:64]`（Version、UserHash、Timestamp、Nonce、SessionID、Role、Flags、LastAckSeq）均受 MAC 保护。
 
-回落规则：首读不足 80B 且匹配 HTTP 方法前缀（`GET `/`POST`/`HEAD` 等）零等待直接回落；其余短包最多等 15ms；任意校验失败严禁发 RST，通过 `PrefixConn` 无损转发至真实 Web 后端（`unix://` 或 `tcp://`）。
+回落规则：HTTP 方法前缀识别后立即通过 `PrefixConn` 回落。非 HTTP 前导在 Role（偏移 56）与 Version（偏移 57）到齐后，如字段不符合合法 v2 取值则立即回落；合法 v2 前导最多等待 250ms 拼齐 80B AuthHeader。首字节等待超时与拼包窗口分离。任意鉴权失败通过 `PrefixConn` 无损转发至真实 Web 后端（`unix://` 或 `tcp://`）。短于 58B 且既非 HTTP 又未形成非法固定字段的前导，受 250ms 总拼包超时约束。
 
 ## 3. 数据帧头 (`FrameHeader`, 14 Bytes)
 - `0` (1B): `Cmd` (`0x01` OPEN_STREAM, `0x02` DATA, `0x03` FIN, `0x04` RST, `0x05` WINDOW_UPDATE, `0x06` ACK_SEQ, `0x07` PADDING_SYNC, `0x08` DRAIN_CONN)
