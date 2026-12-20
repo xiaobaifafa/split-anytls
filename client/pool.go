@@ -620,10 +620,10 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 		}
 
 		var rotateConn net.Conn
-		if p.upConn != nil && !p.upIsDuplex &&
+		if p.upConn != nil && !p.upIsDuplex && p.upRotateBytes > 0 &&
 			(p.upBytes >= p.upRotateBytes ||
-				time.Since(p.upCreated) >= p.upRotateDur ||
-				(!p.upLastData.IsZero() && time.Since(p.upLastData) >= p.upIdleDur)) {
+				(p.upRotateDur > 0 && time.Since(p.upCreated) >= p.upRotateDur) ||
+				(p.upIdleDur > 0 && !p.upLastData.IsZero() && time.Since(p.upLastData) >= p.upIdleDur)) {
 			rotateConn = p.upConn
 			p.upConn = nil
 			p.upShaper = nil
@@ -853,10 +853,10 @@ func (c *SplitClient) uplinkMaintenanceLoop() {
 					continue
 				}
 				conn := p.upConn
-				rotate := !p.upIsDuplex &&
+				rotate := !p.upIsDuplex && p.upRotateBytes > 0 &&
 					(p.upBytes >= p.upRotateBytes ||
-						now.Sub(p.upCreated) >= p.upRotateDur ||
-						(!p.upLastData.IsZero() && now.Sub(p.upLastData) >= p.upIdleDur))
+						(p.upRotateDur > 0 && now.Sub(p.upCreated) >= p.upRotateDur) ||
+						(p.upIdleDur > 0 && !p.upLastData.IsZero() && now.Sub(p.upLastData) >= p.upIdleDur))
 				if rotate {
 					p.upConn = nil
 					p.upShaper = nil
