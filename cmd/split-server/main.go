@@ -55,18 +55,31 @@ Padding         protocol.PaddingProfile `json:"padding"`
 Users           []UserConfig            `json:"users"`
 }
 
+func validateMeshAddress(name, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", name, addr, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || (!ip.IsPrivate() && !ip.IsLoopback()) {
+		return fmt.Errorf("%s=%q must use a private or loopback IP address", name, addr)
+	}
+	return nil
+}
+
 func validateServerConfig(cfg *ServerConfig) error {
 if cfg.MeshListen != "" || cfg.MeshRemote != "" {
 if len(strings.TrimSpace(cfg.MeshSecret)) < minMeshSecretLen {
 return fmt.Errorf("mesh_secret must contain at least %d bytes when mesh is enabled", minMeshSecretLen)
 }
 if cfg.MeshListen != "" {
-host, _, err := net.SplitHostPort(cfg.MeshListen)
-if err != nil {
-return fmt.Errorf("invalid mesh_listen %q: %w", cfg.MeshListen, err)
+if err := validateMeshAddress("mesh_listen", cfg.MeshListen); err != nil {
+return err
 }
-if host == "" || host == "0.0.0.0" || host == "::" {
-return fmt.Errorf("mesh_listen=%q must bind to a WireGuard/private IP, not wildcard", cfg.MeshListen)
+}
+if cfg.MeshRemote != "" {
+if err := validateMeshAddress("mesh_remote", cfg.MeshRemote); err != nil {
+return err
 }
 }
 }
