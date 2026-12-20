@@ -3,8 +3,10 @@ package transport
 import (
 	"context"
 	"crypto/rand"
+	"crypto/ecdh"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/base64"
 	"io"
 	"net"
 	"strconv"
