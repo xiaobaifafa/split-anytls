@@ -3,6 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
 )
@@ -86,5 +89,32 @@ func TestMeshEndpointsRequirePrivateOrLoopbackIPs(t *testing.T) {
 				t.Fatalf("valid private/loopback Mesh endpoint rejected: %v", err)
 			}
 		})
+	}
+}
+
+func TestSecurityModeValidation(t *testing.T) {
+	if err := validateServerConfig(&ServerConfig{}); err != nil {
+		t.Fatalf("empty security_mode should default to TLS: %v", err)
+	}
+	if err := validateServerConfig(&ServerConfig{SecurityMode:"invalid"}); err == nil {
+		t.Fatal("unsupported security_mode was accepted")
+	}
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil { t.Fatal(err) }
+	cfg := &ServerConfig{
+		SecurityMode:"reality",
+		Reality:protocol.RealityModeConfig{
+			Dest:"127.0.0.1:443",
+			ServerNames:[]string{"reality.test"},
+			PrivateKey:base64.RawURLEncoding.EncodeToString(key.Bytes()),
+			ShortIDs:[]string{"01020304"},
+		},
+	}
+	if err := validateServerConfig(cfg); err != nil {
+		t.Fatalf("valid REALITY server config rejected: %v", err)
+	}
+	cfg.Reality.PrivateKey = "invalid"
+	if err := validateServerConfig(cfg); err == nil {
+		t.Fatal("invalid REALITY private key was accepted")
 	}
 }
