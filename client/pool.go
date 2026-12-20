@@ -172,13 +172,6 @@ func (c *SplitClient) setPeerAlive(id PeerID, alive bool) {
 	}
 }
 
-func (p *peerChannel) currentUpConn() net.Conn {
-	p.upMu.Lock()
-	conn := p.upConn
-	p.upMu.Unlock()
-	return conn
-}
-
 // invalidateUpConnIf atomically detaches only the connection used by the
 // unacknowledged OPEN_STREAM, then closes it outside the locks.
 func (p *peerChannel) invalidateUpConnIf(conn net.Conn) {
@@ -573,11 +566,6 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 		c.setPeerAlive(uplinkID, false)
 	}
 	return true, errors.New("client: uplink write failed after retry"), nil
-}
-
-func (c *SplitClient) sendOnDuplex(reqCtx context.Context, p *peerChannel, f *protocol.Frame, noSplit bool) (bool, error) {
-	attempted, err, _ := c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
-	return attempted, err
 }
 
 func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChannel, f *protocol.Frame, noSplit bool) (bool, error, net.Conn) {
