@@ -48,5 +48,6 @@ func BuildRealityServerConfig(cfg protocol.RealityModeConfig) (*reality.Config, 
 		PrivateKey:  privKey,
 		ShortIds:    shortIDs,
 		MaxTimeDiff: 60 * time.Second,
+		SessionTicketsDisabled: true,
 	}, nil
 }
