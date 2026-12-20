@@ -303,7 +303,12 @@ func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
 		if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID {
 			if mesh := m.mesh.Load(); mesh != nil {
 				if err := mesh.Forward(sess.id, sess.userHash, f); err != nil {
-					if f.StreamID != 0 {
+					// OPEN_STREAM delivery is confirmed end-to-end by the
+					// zero-delta WINDOW_UPDATE. A local RST here could race a
+					// partially delivered frame and reject a stream that the
+					// remote peer has already accepted; let the client retry
+					// the same StreamID instead.
+					if f.StreamID != 0 && f.Cmd != protocol.CmdOpenStream {
 						_ = sess.enqueueDownlink(&protocol.Frame{
 							Cmd:      protocol.CmdRst,
 							StreamID: f.StreamID,
