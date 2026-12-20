@@ -149,3 +149,65 @@ func TestOpenStreamSilentWriteReturnsConnForAckTimeoutRetirement(t *testing.T) {
 		t.Fatal("unacknowledged connection was not closed")
 	}
 }
+
+func TestOpenStreamWaitsForReplacementAcrossDuplexDrain(t *testing.T) {
+	oldConn := newSilentWriteConn()
+	newConn := newSilentWriteConn()
+	defer oldConn.Close()
+	defer newConn.Close()
+
+	waitCh := make(chan struct{})
+	p := &peerChannel{
+		ep:           PeerEndpoint{ID: PeerA},
+		upConn:       oldConn,
+		upShaper:     protocol.NewShaper(protocol.DefaultPaddingProfile()),
+		upIsDuplex:   true,
+		upGen:        1,
+		duplexWaitCh: waitCh,
+	}
+	sched := &PeerScheduler{}
+	sched.SetPeerAlive(PeerA, true)
+	c := &SplitClient{
+		ctx:   context.Background(),
+		sched: sched,
+		peers: map[PeerID]*peerChannel{PeerA: p},
+		cfg:   ClientConfig{Padding: protocol.DefaultPaddingProfile()},
+	}
+
+	p.drainDuplexConn(oldConn, 1)
+
+	type sendResult struct {
+		conn net.Conn
+		err  error
+	}
+	result := make(chan sendResult, 1)
+	go func() {
+		_, err, conn := c.sendUplinkWithConn(context.Background(), PeerA, &protocol.Frame{
+			Cmd:      protocol.CmdOpenStream,
+			StreamID: 100,
+		}, true)
+		result <- sendResult{conn: conn, err: err}
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	p.upMu.Lock()
+	p.upConn = newConn
+	p.upShaper = protocol.NewShaper(protocol.DefaultPaddingProfile())
+	p.upIsDuplex = true
+	p.upDraining = false
+	close(p.duplexWaitCh)
+	p.duplexWaitCh = make(chan struct{})
+	p.upMu.Unlock()
+
+	select {
+	case got := <-result:
+		if got.err != nil {
+			t.Fatalf("OPEN_STREAM after duplex drain: %v", got.err)
+		}
+		if got.conn != newConn {
+			t.Fatal("OPEN_STREAM was not sent on the replacement duplex connection")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OPEN_STREAM did not resume after duplex replacement")
+	}
+}
