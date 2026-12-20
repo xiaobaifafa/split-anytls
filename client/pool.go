@@ -572,7 +572,6 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			p.upMu.Unlock()
 			continue
 		}
-		conn := p.upConn
 		p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 		p.upMu.Unlock()
 
