@@ -64,3 +64,14 @@ func TestAttachDownlinkRejectsStaleLastAckSeq(t *testing.T) {
 	var b [1]byte
 	if _,err:=client.Read(b[:]);err==nil {t.Fatal("connection was not closed after stale LastAckSeq rejection")}
 }
+
+func TestAckFrameRollbackClosesSession(t *testing.T) {
+	mgr,s:=newOpenAckTestSession(t)
+	defer mgr.Close()
+	for i:=0;i<4;i++ {
+		if _,err:=s.ringBuf.Append(&protocol.Frame{Cmd:protocol.CmdData,Payload:[]byte{byte(i)}});err!=nil {t.Fatal(err)}
+	}
+	if got,ok:=s.ringBuf.ValidateAndAck(3);!ok||got!=3 {t.Fatalf("seed ack=(%d,%v), want (3,true)",got,ok)}
+	s.processLocalUplinkFrame(&protocol.Frame{Cmd:protocol.CmdAckSeq,Payload:EncodeUint32(2)})
+	if !s.closed.Load() {t.Fatal("session accepted a rolled-back ACK frame")}
+}
