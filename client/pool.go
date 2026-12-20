@@ -454,19 +454,24 @@ func (c *SplitClient) dispatchDownlinkFrame(f *protocol.Frame) {
 }
 
 func (c *SplitClient) sendUplink(reqCtx context.Context, uplinkID PeerID, f *protocol.Frame, noSplit bool) (bool, error) {
+	attempted, err, _ := c.sendUplinkWithConn(reqCtx, uplinkID, f, noSplit)
+	return attempted, err, conn
+}
+
+func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID, f *protocol.Frame, noSplit bool) (bool, error, net.Conn) {
 	if reqCtx == nil {
 		reqCtx = c.ctx
 	}
 	if err := reqCtx.Err(); err != nil {
-		return false, err
+		return false, err, nil
 	}
 	p, ok := c.peers[uplinkID]
 	if !ok {
-		return false, errors.New("client: uplink peer not configured")
+		return false, errors.New("client: uplink peer not configured"), nil
 	}
 
 	if c.sched.IsSinglePeer(uplinkID) {
-		attempted, err := c.sendOnDuplex(reqCtx, p, f, noSplit)
+		attempted, err, conn := c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
 		if !errors.Is(err, errModeSwitched) {
 			return attempted, err
 		}
@@ -474,25 +479,25 @@ func (c *SplitClient) sendUplink(reqCtx context.Context, uplinkID PeerID, f *pro
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if c.ctx.Err() != nil {
-			return false, c.ctx.Err()
+			return false, c.ctx.Err(), nil
 		}
 		if err := reqCtx.Err(); err != nil {
 			return false, err
 		}
 		if c.sched.IsSinglePeer(uplinkID) {
-			return c.sendOnDuplex(reqCtx, p, f, noSplit)
+			return c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
 		}
 
 		p.upMu.Lock()
 		if p.upClosed {
 			p.upMu.Unlock()
-			return false, net.ErrClosed
+			return false, net.ErrClosed, nil
 		}
 		if p.upDraining {
 			p.upMu.Unlock()
 			select {
 			case <-reqCtx.Done():
-				return false, reqCtx.Err()
+				return false, reqCtx.Err(), nil
 			case <-c.ctx.Done():
 				return false, c.ctx.Err()
 			case <-time.After(15 * time.Millisecond):
@@ -561,32 +566,37 @@ func (c *SplitClient) sendUplink(reqCtx context.Context, uplinkID PeerID, f *pro
 		if dialed {
 			c.setPeerAlive(uplinkID, true)
 		}
-		return true, nil
+		return true, nil, p.upConn
 	}
 
 	if c.ctx.Err() == nil && reqCtx.Err() == nil {
 		c.setPeerAlive(uplinkID, false)
 	}
-	return true, errors.New("client: uplink write failed after retry")
+	return true, errors.New("client: uplink write failed after retry"), nil
 }
 
 func (c *SplitClient) sendOnDuplex(reqCtx context.Context, p *peerChannel, f *protocol.Frame, noSplit bool) (bool, error) {
+	attempted, err, _ := c.sendOnDuplexWithConn(reqCtx, p, f, noSplit)
+	return attempted, err
+}
+
+func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChannel, f *protocol.Frame, noSplit bool) (bool, error, net.Conn) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if c.ctx.Err() != nil {
-			return false, c.ctx.Err()
+			return false, c.ctx.Err(), nil
 		}
 		if err := reqCtx.Err(); err != nil {
-			return false, err
+			return false, err, nil
 		}
 		if !c.sched.IsSinglePeer(p.ep.ID) {
-			return false, errModeSwitched
+			return false, errModeSwitched, nil
 		}
 
 		p.upMu.Lock()
 		if p.upClosed {
 			p.upMu.Unlock()
-			return false, net.ErrClosed
+			return false, net.ErrClosed, nil
 		}
 		if p.upConn != nil && p.upIsDuplex && !p.upDraining && p.upShaper != nil {
 			_ = p.upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -599,7 +609,7 @@ func (c *SplitClient) sendOnDuplex(reqCtx context.Context, p *peerChannel, f *pr
 			if err == nil {
 				p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
 				p.upMu.Unlock()
-				return true, nil
+				return true, nil, p.upConn
 			}
 			_ = p.upConn.Close()
 			p.upConn = nil
@@ -610,7 +620,7 @@ func (c *SplitClient) sendOnDuplex(reqCtx context.Context, p *peerChannel, f *pr
 			p.upMu.Unlock()
 
 			if time.Now().After(deadline) {
-				return true, err
+				return true, err, nil
 			}
 			select {
 			case <-c.ctx.Done():
@@ -626,7 +636,7 @@ func (c *SplitClient) sendOnDuplex(reqCtx context.Context, p *peerChannel, f *pr
 		p.upMu.Unlock()
 
 		if time.Now().After(deadline) || !c.sched.IsAlive(p.ep.ID) {
-			return false, errors.New("client: duplex connection unavailable")
+			return false, errors.New("client: duplex connection unavailable"), nil
 		}
 		select {
 		case <-c.ctx.Done():
@@ -746,7 +756,7 @@ func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string
 			break
 		}
 
-		_, sendErr := c.sendUplink(ctx, uplink, openFrame, true)
+		_, sendErr, sentConn := c.sendUplinkWithConn(ctx, uplink, openFrame, true)
 		if sendErr != nil {
 			lastErr = sendErr
 			if ctx.Err() != nil || c.ctx.Err() != nil {
@@ -756,17 +766,22 @@ func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string
 		}
 
 		p := c.peers[uplink]
-		sentConn := p.currentUpConn()
 		timer := time.NewTimer(openStreamAckTimeout)
 		select {
 		case <-st.openAck:
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			return st, uplink, egress, nil
 		case <-st.doneCh:
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			st.errMu.Lock()
 			lastErr = st.remoteErr
@@ -778,13 +793,19 @@ func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string
 			return nil, 0, 0, lastErr
 		case <-ctx.Done():
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			lastErr = ctx.Err()
 			break
 		case <-c.ctx.Done():
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			lastErr = c.ctx.Err()
 			break
