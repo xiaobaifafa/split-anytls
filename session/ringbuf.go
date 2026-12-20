@@ -87,33 +87,44 @@ func (r *DownlinkRingBuffer) Append(f *protocol.Frame) (uint32, error) {
 }
 
 func (r *DownlinkRingBuffer) Ack(ackSeq uint32) {
-	_ = r.AckAndClamp(ackSeq)
+	_, _ = r.ValidateAndAck(ackSeq)
 }
 
+// AckAndClamp preserves the legacy API while ensuring an invalid or stale
+// acknowledgement can never move the retained sequence window backwards.
 func (r *DownlinkRingBuffer) AckAndClamp(ackSeq uint32) uint32 {
+	seq, _ := r.ValidateAndAck(ackSeq)
+	return seq
+}
+
+// ValidateAndAck rejects acknowledgements that move behind the confirmed
+// watermark, point beyond the last assigned sequence, or precede the retained
+// window. Sequence comparisons are wrap-safe through seqAfter.
+func (r *DownlinkRingBuffer) ValidateAndAck(ackSeq uint32) (uint32, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if !r.hasAssigned {
-		return 0
+		return 0, ackSeq == 0
 	}
 	if ackSeq == 0 {
 		if r.hasAcked {
-			return r.lastAcked
+			return r.lastAcked, false
 		}
-		return 0
+		return 0, true
 	}
 	if seqAfter(ackSeq, r.lastAssigned) {
-		if r.hasAcked {
-			return r.lastAcked
+		return r.lastAcked, !r.hasAcked
+	}
+	if r.hasAcked {
+		if ackSeq == r.lastAcked {
+			return r.lastAcked, true
 		}
-		return 0
-	}
-	if r.hasAcked && !seqAfter(ackSeq, r.lastAcked) {
-		return r.lastAcked
-	}
-	if !r.hasAcked && len(r.items) > 0 && seqAfter(r.items[0].Seq, ackSeq) {
-		return 0
+		if !seqAfter(ackSeq, r.lastAcked) {
+			return r.lastAcked, false
+		}
+	} else if len(r.items) > 0 && seqAfter(r.items[0].Seq, ackSeq) {
+		return 0, false
 	}
 
 	freed := 0
@@ -133,10 +144,9 @@ func (r *DownlinkRingBuffer) AckAndClamp(ackSeq uint32) uint32 {
 			r.globalCur.Add(-int64(freed))
 		}
 	}
-
 	r.lastAcked = ackSeq
 	r.hasAcked = true
-	return ackSeq
+	return ackSeq, true
 }
 
 // Clear 释放会话关闭时残留的全部缓冲字节，防止全局下行预算泄漏
