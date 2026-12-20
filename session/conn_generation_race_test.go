@@ -52,6 +52,6 @@ func TestConcurrentDownlinkReplacementKeepsNewestGeneration(t *testing.T) {
 	s.downMu.Unlock()
 	_ = client1.Close()
 	_ = client2.Close()
-	_ = server2.Close()
+	s.closeAll()
 	select { case <-done2: case <-time.After(time.Second): t.Fatal("current downlink did not exit") }
 }
