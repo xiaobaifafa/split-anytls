@@ -174,6 +174,7 @@ func TestOpenStreamWaitsForReplacementAcrossDuplexDrain(t *testing.T) {
 		cfg:   ClientConfig{Padding: protocol.DefaultPaddingProfile()},
 	}
 
+	p.client = &SplitClient{ctx: context.Background()}
 	p.drainDuplexConn(oldConn, 1)
 	p.upMu.Lock()
 	drainingAfterDetach := p.upDraining

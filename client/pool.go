@@ -49,9 +49,16 @@ func armWriteCancellation(ctx context.Context, conn net.Conn) func() {
 }
 
 type PeerEndpoint struct {
-	ID         PeerID
-	Addr       string
-	ServerName string
+	ID           PeerID
+	Addr         string
+	ServerName   string
+	ServerNames  []string
+	SecurityMode string
+	Fingerprint  string
+	TLSInsecure  *bool
+	PublicKey    string
+	ShortID      string
+	ShortIDs     []string
 }
 
 type ClientConfig struct {
@@ -64,10 +71,13 @@ type ClientConfig struct {
 	DownRotateDuration time.Duration
 	UpRotateBytes      int64
 	Padding            protocol.PaddingProfile
+	Policy             *protocol.SplitPolicy
+	PeerDialer         PeerDialerFunc
 }
 
 type SplitClient struct {
 	cfg          ClientConfig
+	policy       *protocol.SplitPolicy
 	userHash     [16]byte
 	sessionID    [16]byte
 	sched        *PeerScheduler
@@ -97,16 +107,21 @@ type peerChannel struct {
 	activeRole uint8
 	activeGen  uint64
 
-	upMu         sync.Mutex
-	upClosed     bool
-	upConn       net.Conn
-	upShaper     *protocol.Shaper
-	upBytes      int64
-	upCreated    time.Time
-	upIsDuplex   bool
-	upDraining   bool
-	upGen        uint64
-	duplexWaitCh chan struct{}
+	upMu            sync.Mutex
+	upClosed        bool
+	upConn          net.Conn
+	upShaper        *protocol.Shaper
+	upBytes         int64
+	upCreated       time.Time
+	upRotateBytes   int64
+	upRotateDur     time.Duration
+	upIdleDur       time.Duration
+	upLastData      time.Time
+	upNextKeepalive time.Time
+	upIsDuplex      bool
+	upDraining      bool
+	upGen           uint64
+	duplexWaitCh    chan struct{}
 }
 
 func NewSplitClient(cfg ClientConfig) (*SplitClient, error) {
@@ -116,21 +131,39 @@ func NewSplitClient(cfg ClientConfig) (*SplitClient, error) {
 	if _, err := ResolveClientHelloID(cfg.Fingerprint); err != nil {
 		return nil, err
 	}
-	if cfg.DownRotateBytes <= 0 {
-		cfg.DownRotateBytes = 16 * 1024 * 1024
+	var policy *protocol.SplitPolicy
+	if cfg.Policy != nil {
+		policy = cfg.Policy.Clone()
+	} else {
+		// Preserve the legacy deterministic scheduler and disabled keepalive
+		// when callers have not opted into an explicit SplitPolicy.
+		policy = protocol.DefaultSplitPolicy()
+		policy.Scheduler.RoleMode = RoleModeStickyDaily
+		disabled := false
+		policy.KeepalivePad.Enabled = &disabled
+		policy.Rotation.IdleRotateSecRange = protocol.IntRange{45, 45}
+		if cfg.DownRotateBytes > 0 {
+			policy.Rotation.DownRotateBytesRange = protocol.Int64Range{cfg.DownRotateBytes, cfg.DownRotateBytes}
+		}
+		if cfg.DownRotateDuration > 0 {
+			sec := int(cfg.DownRotateDuration / time.Second)
+			if sec <= 0 {
+				sec = 1
+			}
+			policy.Rotation.DownRotateSecRange = protocol.IntRange{sec, sec}
+			policy.Rotation.UpRotateSecRange = protocol.IntRange{sec, sec}
+		}
+		if cfg.UpRotateBytes > 0 {
+			policy.Rotation.UpRotateBytesRange = protocol.Int64Range{cfg.UpRotateBytes, cfg.UpRotateBytes}
+		}
+		if cfg.Padding != (protocol.PaddingProfile{}) {
+			policy.Padding = cfg.Padding
+		}
 	}
-	if cfg.DownRotateDuration <= 0 {
-		cfg.DownRotateDuration = 3 * time.Minute
-	}
-	if cfg.UpRotateBytes <= 0 {
-		cfg.UpRotateBytes = 4 * 1024 * 1024
-	}
-	if cfg.Padding == (protocol.PaddingProfile{}) {
-		cfg.Padding = protocol.DefaultPaddingProfile()
-	}
-	if err := cfg.Padding.Validate(); err != nil {
+	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
+	cfg.Padding = policy.Padding
 
 	var sid, salt [16]byte
 	if _, err := rand.Read(sid[:]); err != nil {
@@ -138,13 +171,14 @@ func NewSplitClient(cfg ClientConfig) (*SplitClient, error) {
 	}
 	_, _ = rand.Read(salt[:])
 
-	sched := &PeerScheduler{daySalt: salt}
+	sched := NewPeerScheduler(salt, policy.Scheduler.RoleMode, policy.Scheduler.UDPStickyEnabled())
 	sched.SetPeerAlive(PeerA, cfg.PeerA.Addr != "")
 	sched.SetPeerAlive(PeerB, cfg.PeerB.Addr != "")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &SplitClient{
 		cfg:       cfg,
+		policy:    policy,
 		userHash:  protocol.DeriveUserHash(cfg.PSK),
 		sessionID: sid,
 		sched:     sched,
@@ -164,9 +198,45 @@ func NewSplitClient(cfg ClientConfig) (*SplitClient, error) {
 		c.wg.Add(1)
 		go c.downlinkLoop(c.peers[PeerB])
 	}
-	c.wg.Add(1)
+	c.wg.Add(2)
 	go c.ackFlushLoop()
+	go c.uplinkMaintenanceLoop()
 	return c, nil
+}
+
+func (c *SplitClient) sampleKeepaliveInterval() time.Duration {
+	return time.Duration(c.policy.KeepalivePad.IntervalSecRange.Sample()) * time.Second
+}
+
+// initUplinkStateLocked samples all per-connection thresholds once. Caller holds upMu.
+func (c *SplitClient) initUplinkStateLocked(p *peerChannel, now time.Time) {
+	p.upBytes = 0
+	p.upCreated = now
+	p.upLastData = now
+	p.upRotateBytes = c.policy.Rotation.UpRotateBytesRange.Sample()
+	p.upRotateDur = time.Duration(c.policy.Rotation.UpRotateSecRange.Sample()) * time.Second
+	p.upIdleDur = time.Duration(c.policy.Rotation.IdleRotateSecRange.Sample()) * time.Second
+	if c.policy.KeepalivePad.IsEnabled() {
+		p.upNextKeepalive = now.Add(c.sampleKeepaliveInterval())
+	} else {
+		p.upNextKeepalive = time.Time{}
+	}
+}
+
+func jitterDelay(base time.Duration) time.Duration {
+	extra := time.Duration(randIntN(int(base/3 + 1)))
+	return base + extra
+}
+
+func drainAndCloseConn(ctx context.Context, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	stopCancel := armWriteCancellation(ctx, conn)
+	_ = protocol.WriteFrame(conn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
+	stopCancel()
+	_ = conn.Close()
 }
 
 func (c *SplitClient) IsDuplexMode() bool {
@@ -222,18 +292,19 @@ func (p *peerChannel) hasActiveDuplex(conn net.Conn, gen uint64) bool {
 
 func (p *peerChannel) drainDuplexConn(conn net.Conn, gen uint64) {
 	p.upMu.Lock()
-	if p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining {
+	detached := p.upConn == conn && p.upIsDuplex && p.upGen == gen && !p.upDraining
+	if detached {
 		p.upDraining = true
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = protocol.WriteFrame(conn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
 		p.upConn = nil
 		p.upShaper = nil
 		p.upIsDuplex = false
-		// The drain write is complete while upMu is still held. Do not leave
-		// the channel permanently marked as draining after detaching it.
 		p.upDraining = false
 	}
 	p.upMu.Unlock()
+	if detached {
+		// Drain is best-effort and bounded; never perform socket I/O under upMu.
+		drainAndCloseConn(p.client.ctx, conn)
+	}
 }
 
 func (p *peerChannel) triggerRoleRefresh() {
@@ -269,11 +340,15 @@ func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint
 		}()
 	}
 
-	conn, err := DialTLSWithFingerprint(dialCtx, ep.Addr, ep.ServerName, c.cfg.Fingerprint, c.cfg.TLSInsecure)
+	conn, err := DialPeerConn(dialCtx, ep, c.cfg.Fingerprint, c.cfg.TLSInsecure, c.cfg.PeerDialer)
 	if err != nil {
 		if reqCtx != nil && reqCtx.Err() != nil {
 			return nil, reqCtx.Err()
 		}
+		return nil, err
+	}
+	if err := dialCtx.Err(); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -290,9 +365,15 @@ func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint
 	}
 	raw := hdr.Encode(c.cfg.PSK)
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := writeFull(conn, raw[:]); err != nil {
+	stopWriteCancel := armWriteCancellation(dialCtx, conn)
+	authErr := writeFull(conn, raw[:])
+	stopWriteCancel()
+	if authErr != nil {
 		_ = conn.Close()
-		return nil, err
+		if dialCtx.Err() != nil {
+			return nil, dialCtx.Err()
+		}
+		return nil, authErr
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 	return conn, nil
@@ -321,7 +402,7 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-time.After(backoff):
+			case <-time.After(jitterDelay(backoff)):
 				if backoff < time.Second {
 					backoff *= 2
 				}
@@ -353,13 +434,12 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			}
 			if p.upConn != nil && !p.upIsDuplex {
 				oldUp = p.upConn
-				_ = oldUp.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				_ = protocol.WriteFrame(oldUp, &protocol.Frame{Cmd: protocol.CmdDrainConn})
+				p.upConn = nil
+				p.upShaper = nil
 			}
 			p.upConn = conn
 			p.upShaper = protocol.NewShaper(c.cfg.Padding)
-			p.upBytes = 0
-			p.upCreated = time.Now()
+			c.initUplinkStateLocked(p, time.Now())
 			p.upIsDuplex = true
 			p.upDraining = false
 			p.upGen = gen
@@ -368,20 +448,47 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			p.upMu.Unlock()
 
 			if oldUp != nil {
-				_ = oldUp.Close()
+				drainAndCloseConn(c.ctx, oldUp)
 			}
 		}
 
 		c.setPeerAlive(p.ep.ID, true)
 
 		connStart := time.Now()
+		downRotateBytes := c.policy.Rotation.DownRotateBytesRange.Sample()
+		downRotateDur := time.Duration(c.policy.Rotation.DownRotateSecRange.Sample()) * time.Second
+		idleRotateDur := time.Duration(c.policy.Rotation.IdleRotateSecRange.Sample()) * time.Second
 		var recvBytes int64
 		unackedCount := 0
 
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+			remain := downRotateDur - time.Since(connStart)
+			if remain <= 0 {
+				if role == protocol.RoleDuplex {
+					if p.hasActiveDuplex(conn, gen) {
+						c.sendAckForPeer(p)
+					}
+					p.drainDuplexConn(conn, gen)
+				} else {
+					c.sendAckForPeer(p)
+				}
+				break
+			}
+			wait := idleRotateDur
+			if remain < wait {
+				wait = remain
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(wait))
 			f, err := protocol.ReadFrame(conn)
 			if err != nil {
+				if role == protocol.RoleDuplex {
+					if p.hasActiveDuplex(conn, gen) {
+						c.sendAckForPeer(p)
+					}
+					p.drainDuplexConn(conn, gen)
+				} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					c.sendAckForPeer(p)
+				}
 				break
 			}
 
@@ -404,7 +511,7 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 				unackedCount = 0
 			}
 
-			if recvBytes >= c.cfg.DownRotateBytes || time.Since(connStart) >= c.cfg.DownRotateDuration {
+			if recvBytes >= downRotateBytes || time.Since(connStart) >= downRotateDur {
 				if role == protocol.RoleDuplex {
 					if p.hasActiveDuplex(conn, gen) {
 						c.sendAckForPeer(p)
@@ -516,12 +623,19 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			continue
 		}
 
-		if p.upConn != nil && !p.upIsDuplex && (p.upBytes >= c.cfg.UpRotateBytes || time.Since(p.upCreated) >= c.cfg.DownRotateDuration) {
-			_ = p.upConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			_ = protocol.WriteFrame(p.upConn, &protocol.Frame{Cmd: protocol.CmdDrainConn})
-			_ = p.upConn.Close()
+		var rotateConn net.Conn
+		if p.upConn != nil && !p.upIsDuplex && p.upRotateBytes > 0 &&
+			(p.upBytes >= p.upRotateBytes ||
+				(p.upRotateDur > 0 && time.Since(p.upCreated) >= p.upRotateDur) ||
+				(p.upIdleDur > 0 && !p.upLastData.IsZero() && time.Since(p.upLastData) >= p.upIdleDur)) {
+			rotateConn = p.upConn
 			p.upConn = nil
 			p.upShaper = nil
+		}
+		if rotateConn != nil {
+			p.upMu.Unlock()
+			drainAndCloseConn(c.ctx, rotateConn)
+			continue
 		}
 
 		dialed := false
@@ -547,8 +661,7 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			}
 			p.upConn = conn
 			p.upShaper = protocol.NewShaper(c.cfg.Padding)
-			p.upBytes = 0
-			p.upCreated = time.Now()
+			c.initUplinkStateLocked(p, time.Now())
 			p.upIsDuplex = false
 			p.upDraining = false
 			dialed = true
@@ -576,6 +689,9 @@ func (c *SplitClient) sendUplinkWithConn(reqCtx context.Context, uplinkID PeerID
 			continue
 		}
 		p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
+		if f.Cmd != protocol.CmdPaddingSync {
+			p.upLastData = time.Now()
+		}
 		p.upMu.Unlock()
 
 		if dialed {
@@ -610,6 +726,25 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 		}
 		if p.upConn != nil && p.upIsDuplex && !p.upDraining && p.upShaper != nil {
 			conn := p.upConn
+			if p.upRotateBytes > 0 &&
+				(p.upBytes >= p.upRotateBytes || time.Since(p.upCreated) >= p.upRotateDur) {
+				p.upConn = nil
+				p.upShaper = nil
+				p.upIsDuplex = false
+				p.upDraining = false
+				waitCh := p.duplexWaitCh
+				p.upMu.Unlock()
+				drainAndCloseConn(c.ctx, conn)
+				select {
+				case <-c.ctx.Done():
+					return false, c.ctx.Err(), nil
+				case <-reqCtx.Done():
+					return false, reqCtx.Err(), nil
+				case <-waitCh:
+				case <-time.After(30 * time.Millisecond):
+				}
+				continue
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			stopReqCancel := armWriteCancellation(reqCtx, conn)
 			stopClientCancel := armWriteCancellation(c.ctx, conn)
@@ -623,16 +758,17 @@ func (c *SplitClient) sendOnDuplexWithConn(reqCtx context.Context, p *peerChanne
 			stopClientCancel()
 			if err == nil {
 				p.upBytes += int64(len(f.Payload) + protocol.FrameHeaderSize)
+				p.upLastData = time.Now()
 				p.upMu.Unlock()
 				return true, nil, conn
 			}
-			_ = conn.Close()
 			p.upConn = nil
 			p.upShaper = nil
 			p.upIsDuplex = false
 			p.upDraining = false
 			waitCh := p.duplexWaitCh
 			p.upMu.Unlock()
+			_ = conn.Close()
 
 			if time.Now().After(deadline) {
 				return true, err, nil
@@ -702,6 +838,81 @@ func (c *SplitClient) ackFlushLoop() {
 			}
 		case <-c.ctx.Done():
 			return
+		}
+	}
+}
+
+func (c *SplitClient) uplinkMaintenanceLoop() {
+	defer c.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case now := <-ticker.C:
+			for _, p := range c.peers {
+				p.upMu.Lock()
+				if p.upClosed || p.upConn == nil || p.upDraining {
+					p.upMu.Unlock()
+					continue
+				}
+				conn := p.upConn
+				rotate := !p.upIsDuplex && p.upRotateBytes > 0 &&
+					(p.upBytes >= p.upRotateBytes ||
+						(p.upRotateDur > 0 && now.Sub(p.upCreated) >= p.upRotateDur) ||
+						(p.upIdleDur > 0 && !p.upLastData.IsZero() && now.Sub(p.upLastData) >= p.upIdleDur))
+				if rotate {
+					p.upConn = nil
+					p.upShaper = nil
+					p.upMu.Unlock()
+					drainAndCloseConn(c.ctx, conn)
+					continue
+				}
+
+				keepalive := c.policy.KeepalivePad.IsEnabled() &&
+					!p.upNextKeepalive.IsZero() && !now.Before(p.upNextKeepalive)
+				var padLen uint16
+				if keepalive {
+					padLen = uint16(c.policy.KeepalivePad.BytesRange.Sample())
+					p.upNextKeepalive = now.Add(c.sampleKeepaliveInterval())
+					// Reserve this connection while the probe is written so
+					// normal uplink writers cannot interleave another frame.
+					p.upDraining = true
+				}
+				p.upMu.Unlock()
+
+				if !keepalive {
+					continue
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				stopCancel := armWriteCancellation(c.ctx, conn)
+				err := protocol.WriteFrame(conn, &protocol.Frame{
+					Cmd:        protocol.CmdPaddingSync,
+					TargetPeer: protocol.PeerLocal,
+					PadLen:     padLen,
+				})
+				stopCancel()
+
+				p.upMu.Lock()
+				stillCurrent := p.upConn == conn
+				if stillCurrent {
+					if err != nil {
+						p.upConn = nil
+						p.upShaper = nil
+						p.upIsDuplex = false
+						p.upDraining = false
+					} else {
+						p.upBytes += int64(protocol.FrameHeaderSize + int(padLen))
+						p.upDraining = false
+					}
+				}
+				p.upMu.Unlock()
+				if err != nil {
+					_ = conn.Close()
+				}
+			}
 		}
 	}
 }

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -19,6 +20,8 @@ const (
 	FingerprintRandomized = "randomized"
 	FingerprintGolang     = "golang"
 )
+
+type PeerDialerFunc func(ctx context.Context, ep PeerEndpoint, fingerprint string, insecure bool) (net.Conn, error)
 
 func ResolveClientHelloID(fingerprint string) (utls.ClientHelloID, error) {
 	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
@@ -41,12 +44,53 @@ func ResolveClientHelloID(fingerprint string) (utls.ClientHelloID, error) {
 	}
 }
 
+func DialPeerConn(ctx context.Context, ep PeerEndpoint, defaultFP string, defaultInsecure bool, customDialer PeerDialerFunc) (net.Conn, error) {
+	fp := strings.TrimSpace(ep.Fingerprint)
+	if fp == "" {
+		fp = defaultFP
+	}
+	if fp == "" {
+		fp = FingerprintChrome
+	}
+	if _, err := ResolveClientHelloID(fp); err != nil {
+		return nil, err
+	}
+
+	insecure := defaultInsecure
+	if ep.TLSInsecure != nil {
+		insecure = *ep.TLSInsecure
+	}
+
+	resolved := ep
+	if resolved.ServerName == "" && len(resolved.ServerNames) > 0 {
+		resolved.ServerName = resolved.ServerNames[randIntN(len(resolved.ServerNames))]
+	}
+	if resolved.ShortID == "" && len(resolved.ShortIDs) > 0 {
+		resolved.ShortID = resolved.ShortIDs[randIntN(len(resolved.ShortIDs))]
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(resolved.SecurityMode))
+	if mode == "" {
+		mode = "tls"
+	}
+	switch mode {
+	case "reality":
+		if customDialer == nil {
+			return nil, errors.New("client: reality mode requires PeerDialer (inject Xray-core reality dialer)")
+		}
+		return customDialer(ctx, resolved, fp, insecure)
+	case "tls":
+		return DialTLSWithFingerprint(ctx, resolved.Addr, resolved.ServerName, fp, insecure)
+	default:
+		return nil, fmt.Errorf("client: unsupported security_mode %q", mode)
+	}
+}
+
 func DialTLSWithFingerprint(ctx context.Context, addr, serverName, fingerprint string, insecure bool) (*utls.UConn, error) {
 	helloID, err := ResolveClientHelloID(fingerprint)
 	if err != nil {
 		return nil, err
 	}
-
 	if serverName == "" {
 		if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
 			serverName = host
@@ -92,6 +136,5 @@ func DialTLSWithFingerprint(ctx context.Context, addr, serverName, fingerprint s
 		return nil, err
 	}
 	_ = rawConn.SetDeadline(time.Time{})
-
 	return uConn, nil
 }

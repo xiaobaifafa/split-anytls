@@ -1,9 +1,12 @@
 package client
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -13,15 +16,36 @@ type PeerID uint8
 const (
 	PeerA PeerID = 0x01
 	PeerB PeerID = 0x02
+
+	RoleModeRandomAlternate = "random_alternate"
+	RoleModeStickyDaily     = "sticky_daily"
+	RoleModeRandom          = "random"
 )
 
 type PeerScheduler struct {
 	daySalt    [16]byte
+	roleMode   string
+	udpSticky  bool
 	peerAAlive atomic.Bool
 	peerBAlive atomic.Bool
+
+	altMu        sync.Mutex
+	altInit      bool
+	altPair      uint8
+	altRemaining int
 }
 
-// SetPeerAlive 更新节点存活状态，返回状态是否发生变化
+func NewPeerScheduler(daySalt [16]byte, roleMode string, udpSticky bool) *PeerScheduler {
+	if roleMode == "" {
+		roleMode = RoleModeRandomAlternate
+	}
+	return &PeerScheduler{
+		daySalt:   daySalt,
+		roleMode:  roleMode,
+		udpSticky: udpSticky,
+	}
+}
+
 func (s *PeerScheduler) SetPeerAlive(id PeerID, alive bool) bool {
 	if id == PeerA {
 		return s.peerAAlive.Swap(alive) != alive
@@ -42,7 +66,6 @@ func (s *PeerScheduler) IsAlive(id PeerID) bool {
 	return false
 }
 
-// IsSinglePeer 返回当前是否仅剩指定节点存活（应切换为 RoleDuplex 单机双工兜底）
 func (s *PeerScheduler) IsSinglePeer(id PeerID) bool {
 	aOK := s.peerAAlive.Load()
 	bOK := s.peerBAlive.Load()
@@ -55,11 +78,9 @@ func (s *PeerScheduler) IsSinglePeer(id PeerID) bool {
 	return false
 }
 
-// SelectPath TCP 主域粘性调度：返回 (上行入口, 实际落地发下行节点, 是否双工降级)
 func (s *PeerScheduler) SelectPath(rootDomain string) (uplink PeerID, egress PeerID, duplex bool) {
 	aOK := s.peerAAlive.Load()
 	bOK := s.peerBAlive.Load()
-
 	if aOK && !bOK {
 		return PeerA, PeerA, true
 	}
@@ -67,23 +88,52 @@ func (s *PeerScheduler) SelectPath(rootDomain string) (uplink PeerID, egress Pee
 		return PeerB, PeerB, true
 	}
 
-	dayBucket := time.Now().UTC().Format("2006-01-02")
-	return s.hashSplit(dayBucket + ":" + rootDomain)
+	switch s.roleMode {
+	case RoleModeRandomAlternate:
+		return s.nextRandomAlternate()
+	case RoleModeRandom:
+		if randIntN(2) == 0 {
+			return PeerA, PeerB, false
+		}
+		return PeerB, PeerA, false
+	default:
+		dayBucket := time.Now().UTC().Format("2006-01-02")
+		return s.hashSplit(dayBucket + ":" + rootDomain)
+	}
 }
 
-// SelectUDPPath UDP 强粘性调度：按目标 Host:Port 固定落地出口，防止语音/游戏/QUIC NAT 映射失效
 func (s *PeerScheduler) SelectUDPPath(host string, port uint16) (uplink PeerID, egress PeerID, duplex bool) {
 	aOK := s.peerAAlive.Load()
 	bOK := s.peerBAlive.Load()
-
 	if aOK && !bOK {
 		return PeerA, PeerA, true
 	}
 	if !aOK && bOK {
 		return PeerB, PeerB, true
 	}
+	if s.roleMode == "" || s.udpSticky {
+		return s.hashSplit(fmt.Sprintf("udp:%s:%d", host, port))
+	}
+	return s.SelectPath(host)
+}
 
-	return s.hashSplit(fmt.Sprintf("udp:%s:%d", host, port))
+func (s *PeerScheduler) nextRandomAlternate() (PeerID, PeerID, bool) {
+	s.altMu.Lock()
+	defer s.altMu.Unlock()
+	if s.altRemaining <= 0 {
+		if !s.altInit {
+			s.altPair = uint8(randIntN(2))
+			s.altInit = true
+		} else {
+			s.altPair ^= 1
+		}
+		s.altRemaining = 1 + randIntN(3)
+	}
+	s.altRemaining--
+	if s.altPair == 0 {
+		return PeerA, PeerB, false
+	}
+	return PeerB, PeerA, false
 }
 
 func (s *PeerScheduler) hashSplit(key string) (PeerID, PeerID, bool) {
@@ -91,9 +141,19 @@ func (s *PeerScheduler) hashSplit(key string) (PeerID, PeerID, bool) {
 	h.Write(s.daySalt[:])
 	h.Write([]byte(key))
 	sum := binary.BigEndian.Uint32(h.Sum(nil)[:4])
-
 	if sum%2 == 0 {
 		return PeerA, PeerB, false
 	}
 	return PeerB, PeerA, false
+}
+
+func randIntN(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0
+	}
+	return int(v.Int64())
 }
