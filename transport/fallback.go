@@ -12,7 +12,7 @@ import (
 
 const (
 	MaxConcurrentFallbacks = 512
-	firstReadTotalTimeout  = 3 * time.Second
+	firstReadTotalTimeout  = 250 * time.Millisecond
 	fallbackHalfCloseDrain = 5 * time.Second
 )
 
@@ -72,7 +72,7 @@ func PeekAuthOrFallback(
 	return PeekAuthOrFallbackScoped(conn, fallbackTarget, lookupPSK, scoped)
 }
 
-// PeekAuthOrFallbackScoped 增量读取首包：命中 HTTP 前缀零等待回落，非 HTTP 在总超时内完整等待分段鉴权头
+// PeekAuthOrFallbackScoped 增量读取首包：命中 HTTP 前缀零等待回落，明显非法 v2 前导立即回落；合法头前缀最多等待 250ms
 func PeekAuthOrFallbackScoped(
 	conn net.Conn,
 	fallbackTarget string,
@@ -90,6 +90,13 @@ func PeekAuthOrFallbackScoped(
 		if m > 0 {
 			n += m
 			if n >= 4 && looksLikeHTTP(buf[:n]) {
+				_ = conn.SetReadDeadline(time.Time{})
+				go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
+				return nil, io.EOF
+			}
+			// Role and Version are fixed-position fields. Once both arrive,
+			// an impossible v2 prefix can be handed to fallback immediately.
+			if n >= 58 && (buf[56] < protocol.RoleUp || buf[56] > protocol.RoleDuplex || buf[57] != protocol.VersionV2) {
 				_ = conn.SetReadDeadline(time.Time{})
 				go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
 				return nil, io.EOF
