@@ -175,6 +175,13 @@ func TestOpenStreamWaitsForReplacementAcrossDuplexDrain(t *testing.T) {
 	}
 
 	p.drainDuplexConn(oldConn, 1)
+	p.upMu.Lock()
+	drainingAfterDetach := p.upDraining
+	detachedAfterDrain := p.upConn == nil
+	p.upMu.Unlock()
+	if drainingAfterDetach || !detachedAfterDrain {
+		t.Fatal("completed duplex drain left stale uplink state")
+	}
 
 	type sendResult struct {
 		conn net.Conn
