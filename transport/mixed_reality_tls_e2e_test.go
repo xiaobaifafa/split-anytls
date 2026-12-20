@@ -183,7 +183,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	if err!=nil {t.Fatal(err)}
 	reality.DetectPostHandshakeRecordsLens(realityCfg)
 
-	peerBCert:=realityTestCertificate(t)
+	peerBCert:=mixedTLSCertificate(t)
 	peerBListener,err:=tls.Listen("tcp","127.0.0.1:0",&tls.Config{
 		Certificates:[]tls.Certificate{peerBCert},
 		MinVersion:tls.VersionTLS13,
