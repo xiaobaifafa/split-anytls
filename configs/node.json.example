@@ -2,6 +2,12 @@
   "peer_id": 1,
   "listen": ":443",
   "security_mode": "tls",
+  "reality": {
+    "dest": "127.0.0.1:443",
+    "server_names": ["node.example.com"],
+    "private_key": "replace-with-base64url-encoded-32-byte-x25519-private-key",
+    "short_ids": ["01020304"]
+  },
   "tls_cert": "/etc/letsencrypt/live/node-a.example.com/fullchain.pem",
   "tls_key": "/etc/letsencrypt/live/node-a.example.com/privkey.pem",
   "fallback": "unix:///run/nginx-fallback.sock",
