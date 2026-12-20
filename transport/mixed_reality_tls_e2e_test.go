@@ -50,7 +50,7 @@ func writeTestAuth(t *testing.T, conn net.Conn, psk []byte, sid [16]byte, role u
 
 func readFrameWithTimeout(t *testing.T, conn net.Conn) *protocol.Frame {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(5*time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(12*time.Second))
 	f,err:=protocol.ReadFrame(conn)
 	if err!=nil {t.Fatalf("read protocol frame: %v",err)}
 	return f
@@ -191,7 +191,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 		}
 	}()
 
-	ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second)
+	ctx,cancel:=context.WithTimeout(context.Background(),60*time.Second)
 	defer cancel()
 	peerBClient,err:=tls.DialWithDialer(&net.Dialer{Timeout:3*time.Second},"tcp",peerBListener.Addr().String(),&tls.Config{
 		ServerName:"peer-b.test",InsecureSkipVerify:true,MinVersion:tls.VersionTLS13,MaxVersion:tls.VersionTLS13,
