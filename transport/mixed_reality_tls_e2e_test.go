@@ -284,7 +284,7 @@ func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	// Simulate PeerB disappearing. The surviving PeerA listener/session still
 	// accepts a local route and carries a complete OPEN_STREAM ACK + data flow.
 	if err:=meshB.Close();err!=nil {t.Fatalf("close PeerB mesh: %v",err)}
-	peerADown,err:=realityTestDial(ctx,peerAListener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
+	peerADown,err:=mixedRealityDial(ctx,peerAListener.Addr().String(),"reality.test",serverKey.PublicKey().Bytes(),shortID)
 	if err!=nil {t.Fatalf("PeerA REALITY downlink after PeerB loss: %v",err)}
 	defer peerADown.Close()
 	writeTestAuth(t,peerADown,psk,sessionID,protocol.RoleDown)
