@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"strings"
@@ -12,7 +13,9 @@ import (
 
 const (
 	MaxConcurrentFallbacks = 512
-	firstReadTotalTimeout  = 250 * time.Millisecond
+	DefaultAuthHeaderTimeout = 2 * time.Second
+	DefaultHandshakeTimeout  = 5 * time.Second
+	firstReadTotalTimeout    = DefaultAuthHeaderTimeout
 	fallbackHalfCloseDrain = 5 * time.Second
 )
 
@@ -30,6 +33,13 @@ func (c *PrefixConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return c.Conn.Read(p)
+}
+
+func (c *PrefixConn) HandshakeContext(ctx context.Context) error {
+	if hs, ok := c.Conn.(interface{ HandshakeContext(context.Context) error }); ok {
+		return hs.HandshakeContext(ctx)
+	}
+	return nil
 }
 
 func (c *PrefixConn) CloseWrite() error {
@@ -72,15 +82,45 @@ func PeekAuthOrFallback(
 	return PeekAuthOrFallbackScoped(conn, fallbackTarget, lookupPSK, scoped)
 }
 
-// PeekAuthOrFallbackScoped 增量读取首包：命中 HTTP 前缀零等待回落，明显非法 v2 前导立即回落；合法头前缀最多等待 250ms
+// completeHandshake separates TLS/REALITY negotiation from the AuthHeader read budget.
+func completeHandshake(conn net.Conn) error {
+	hs, ok := conn.(interface{ HandshakeContext(context.Context) error })
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultHandshakeTimeout)
+	defer cancel()
+	return hs.HandshakeContext(ctx)
+}
+
+// PeekAuthOrFallbackScoped preserves immediate invalid-prefix fallback while
+// allowing a valid v2 AuthHeader up to DefaultAuthHeaderTimeout after handshake.
 func PeekAuthOrFallbackScoped(
 	conn net.Conn,
 	fallbackTarget string,
 	lookupPSK func([16]byte) ([]byte, bool),
 	checkReplay func(userHash, nonce [16]byte) bool,
 ) (*protocol.AuthHeader, error) {
+	return PeekAuthOrFallbackScopedWithTimeout(conn, fallbackTarget, lookupPSK, checkReplay, DefaultAuthHeaderTimeout)
+}
+
+// PeekAuthOrFallbackScopedWithTimeout allows tests to inject a shorter header window.
+func PeekAuthOrFallbackScopedWithTimeout(
+	conn net.Conn,
+	fallbackTarget string,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+	headerTimeout time.Duration,
+) (*protocol.AuthHeader, error) {
+	if err := completeHandshake(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if headerTimeout <= 0 {
+		headerTimeout = DefaultAuthHeaderTimeout
+	}
 	buf := make([]byte, protocol.AuthHeaderSize)
-	_ = conn.SetReadDeadline(time.Now().Add(firstReadTotalTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(headerTimeout))
 
 	n := 0
 	var readErr error
