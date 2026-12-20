@@ -631,8 +631,14 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 	}
 	switch f.Cmd {
 	case protocol.CmdAckSeq:
-		if ack, err := DecodeUint32(f.Payload); err == nil {
-			s.ringBuf.Ack(ack)
+		ack, err := DecodeUint32(f.Payload)
+		if err != nil {
+			s.closeAll()
+			return
+		}
+		if _, ok := s.ringBuf.ValidateAndAck(ack); !ok {
+			s.closeAll()
+			return
 		}
 
 	case protocol.CmdOpenStream:
