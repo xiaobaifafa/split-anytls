@@ -263,7 +263,17 @@ func (m *PeerMesh) forwardOpenStreamFresh(sessionID [16]byte, userHash [16]byte,
 		}
 		return err
 	}
-	defer conn.Close()
+	done := make(chan struct{})
+	stopCancel := context.AfterFunc(m.ctx, func() {
+		_ = conn.Close()
+		close(done)
+	})
+	defer func() {
+		if !stopCancel() {
+			<-done
+		}
+		_ = conn.Close()
+	}()
 
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -284,7 +294,7 @@ func (m *PeerMesh) Forward(sessionID [16]byte, userHash [16]byte, f *protocol.Fr
 	if m.remoteAddr == "" {
 		return errors.New("transport: remote mesh peer not configured")
 	}
-	// OPEN_STREAM must not depend on a potentially half-open persistent shard.
+	// OPEN_STREAM and RST must not depend on a potentially half-open persistent shard.
 	// A fresh authenticated connection plus the end-to-end stream ACK makes
 	// delivery observable without changing the mesh or protocol wire format.
 	if f != nil && (f.Cmd == protocol.CmdOpenStream || f.Cmd == protocol.CmdRst) {
