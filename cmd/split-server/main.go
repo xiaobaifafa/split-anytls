@@ -22,6 +22,7 @@ import (
 "github.com/xiaobaifafa/split-anytls/protocol"
 "github.com/xiaobaifafa/split-anytls/session"
 "github.com/xiaobaifafa/split-anytls/transport"
+"github.com/xtls/reality"
 )
 
 const (
@@ -39,6 +40,8 @@ PSK string `json:"psk"`
 type ServerConfig struct {
 PeerID          uint8                   `json:"peer_id"`
 Listen          string                  `json:"listen"`
+SecurityMode    string                  `json:"security_mode"`
+Reality         protocol.RealityModeConfig `json:"reality"`
 TLSCert         string                  `json:"tls_cert"`
 TLSKey          string                  `json:"tls_key"`
 Fallback        string                  `json:"fallback"`
@@ -68,6 +71,10 @@ func validateMeshAddress(name, addr string) error {
 }
 
 func validateServerConfig(cfg *ServerConfig) error {
+mode := strings.ToLower(strings.TrimSpace(cfg.SecurityMode))
+if mode == "" { mode = "tls" }
+if mode != "tls" && mode != "reality" { return fmt.Errorf("security_mode must be tls or reality, got %q", cfg.SecurityMode) }
+if mode == "reality" { if _, err := transport.BuildRealityServerConfig(cfg.Reality); err != nil { return err } }
 if cfg.MeshListen != "" || cfg.MeshRemote != "" {
 if len(strings.TrimSpace(cfg.MeshSecret)) < minMeshSecretLen {
 return fmt.Errorf("mesh_secret must contain at least %d bytes when mesh is enabled", minMeshSecretLen)
@@ -374,9 +381,13 @@ if cfg.Padding == (protocol.PaddingProfile{}) {
 cfg.Padding = protocol.DefaultPaddingProfile()
 }
 
-reloader, err := newCertReloader(cfg.TLSCert, cfg.TLSKey)
-if err != nil {
-log.Fatalf("load tls cert/key failed: %v", err)
+securityMode := strings.ToLower(strings.TrimSpace(cfg.SecurityMode))
+if securityMode == "" { securityMode = "tls" }
+var reloader *certReloader
+if securityMode == "tls" {
+	var err error
+	reloader, err = newCertReloader(cfg.TLSCert, cfg.TLSKey)
+	if err != nil { log.Fatalf("load tls cert/key failed: %v", err) }
 }
 
 users := protocol.NewUserStore()
@@ -409,21 +420,24 @@ defer mesh.Close()
 
 adminSrv := startAdminHTTP(cfg.AdminListen, cfg.AdminToken, users, ledger, mgr)
 
-tlsCfg := &tls.Config{
-GetCertificate: reloader.getCertificate,
-MinVersion:     tls.VersionTLS12,
-NextProtos:     []string{"http/1.1"},
+var ln net.Listener
+var realityCfg *reality.Config
+if securityMode == "reality" {
+	realityCfg, err = transport.BuildRealityServerConfig(cfg.Reality)
+	if err != nil { log.Fatalf("build REALITY server config failed: %v", err) }
+	reality.DetectPostHandshakeRecordsLens(realityCfg)
+	ln, err = net.Listen("tcp", cfg.Listen)
+} else {
+	tlsCfg := &tls.Config{GetCertificate: reloader.getCertificate, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	ln, err = tls.Listen("tcp", cfg.Listen, tlsCfg)
 }
-ln, err := tls.Listen("tcp", cfg.Listen, tlsCfg)
-if err != nil {
-log.Fatalf("tls listen on %s failed: %v", cfg.Listen, err)
-}
+if err != nil { log.Fatalf("%s listen on %s failed: %v", securityMode, cfg.Listen, err) }
 
 preAuthSem := make(chan struct{}, cfg.MaxPreAuthConns)
 connSem := make(chan struct{}, cfg.MaxConns)
 
-log.Printf("[SPLIT-SERVER] Peer=%d listen=%s mesh=%s->%s fallback=%s users=%d maxConns=%d",
-cfg.PeerID, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users), cfg.MaxConns)
+log.Printf("[SPLIT-SERVER] Peer=%d security=%s listen=%s mesh=%s->%s fallback=%s users=%d maxConns=%d",
+cfg.PeerID, securityMode, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users), cfg.MaxConns)
 
 go func() {
 for {
@@ -439,6 +453,11 @@ continue
 }
 
 go func(c net.Conn) {
+if realityCfg != nil {
+		realityConn, realityErr := reality.Server(context.Background(), c, realityCfg)
+		if realityErr != nil { return }
+		c = realityConn
+	}
 auth, err := transport.PeekAuthOrFallbackScoped(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecordForUser)
 <-preAuthSem
 if err != nil {
