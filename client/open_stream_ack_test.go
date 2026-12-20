@@ -1,7 +1,10 @@
 package client
 
 import (
+	"context"
+	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,5 +69,78 @@ func TestInvalidateUpConnIfDoesNotCloseReplacement(t *testing.T) {
 	p.connMu.Unlock()
 	if up != newConn || active != newConn {
 		t.Fatal("stale-connection cleanup detached a replacement connection")
+	}
+}
+
+type silentWriteConn struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newSilentWriteConn() *silentWriteConn {
+	return &silentWriteConn{closed: make(chan struct{})}
+}
+
+func (c *silentWriteConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, io.EOF
+}
+func (c *silentWriteConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *silentWriteConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+func (c *silentWriteConn) LocalAddr() net.Addr                { return testAddr("local") }
+func (c *silentWriteConn) RemoteAddr() net.Addr               { return testAddr("remote") }
+func (c *silentWriteConn) SetDeadline(time.Time) error        { return nil }
+func (c *silentWriteConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *silentWriteConn) SetWriteDeadline(time.Time) error   { return nil }
+
+type testAddr string
+
+func (a testAddr) Network() string { return "test" }
+func (a testAddr) String() string  { return string(a) }
+
+func TestOpenStreamSilentWriteReturnsConnForAckTimeoutRetirement(t *testing.T) {
+	silent := newSilentWriteConn()
+	p := &peerChannel{
+		ep:       PeerEndpoint{ID: PeerA},
+		upConn:   silent,
+		upShaper: protocol.NewShaper(protocol.DefaultPaddingProfile()),
+	}
+	sched := &PeerScheduler{}
+	sched.SetPeerAlive(PeerA, true)
+	sched.SetPeerAlive(PeerB, true)
+	c := &SplitClient{
+		ctx:    context.Background(),
+		sched:  sched,
+		peers:  map[PeerID]*peerChannel{PeerA: p},
+		cfg:    ClientConfig{Padding: protocol.DefaultPaddingProfile()},
+	}
+
+	attempted, err, usedConn := c.sendUplinkWithConn(context.Background(), PeerA, &protocol.Frame{
+		Cmd:      protocol.CmdOpenStream,
+		StreamID: 99,
+	}, true)
+	if err != nil || !attempted {
+		t.Fatalf("sendUplinkWithConn() = (%v, %v), want attempted success", attempted, err)
+	}
+	if usedConn != silent {
+		t.Fatal("sendUplinkWithConn did not return the exact connection used")
+	}
+
+	// The fake TCP peer accepts every local Write but never consumes a frame
+	// or returns an OPEN_STREAM ACK, reproducing the half-open silent-drop case.
+	p.invalidateUpConnIf(usedConn)
+	p.upMu.Lock()
+	remaining := p.upConn
+	p.upMu.Unlock()
+	if remaining != nil {
+		t.Fatal("unacknowledged connection was not detached")
+	}
+	select {
+	case <-silent.closed:
+	default:
+		t.Fatal("unacknowledged connection was not closed")
 	}
 }
