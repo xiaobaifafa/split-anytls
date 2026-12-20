@@ -134,7 +134,6 @@ func sendFrame(t *testing.T, conn net.Conn, f *protocol.Frame) {
 
 func TestMixedRealityPeerAAndTLSPeerBStreamE2EOffline(t *testing.T) {
 	psk:=[]byte("mixed-peer-offline-e2e-user-psk")
-	userHash:=protocol.DeriveUserHash(psk)
 	var sessionID [16]byte
 	if _,err:=rand.Read(sessionID[:]);err!=nil {t.Fatal(err)}
 
