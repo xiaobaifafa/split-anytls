@@ -198,7 +198,14 @@ func TestPolicyKeepalivePaddingRunsOutsideUplinkLock(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	conn := newPolicyDialTestConn(nil)
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	conn := newPolicyDialTestConn(func(writeNo int, _ []byte) {
+		if writeNo == 1 {
+			close(writeStarted)
+			<-releaseWrite
+		}
+	})
 	p := &peerChannel{
 		upConn: conn, upShaper: protocol.NewShaper(policy.Padding),
 		upCreated: time.Now(), upLastData: time.Now(),
@@ -217,14 +224,24 @@ func TestPolicyKeepalivePaddingRunsOutsideUplinkLock(t *testing.T) {
 		close(done)
 	}()
 
-	deadline := time.After(2500 * time.Millisecond)
-	for conn.writeCount() == 0 {
-		select {
-		case <-deadline:
-			t.Fatal("policy keepalive padding was not written")
-		case <-time.After(10 * time.Millisecond):
-		}
+	select {
+	case <-writeStarted:
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("policy keepalive padding was not written")
 	}
+	if !p.upMu.TryLock() {
+		close(releaseWrite)
+		t.Fatal("uplink state mutex was held during keepalive socket write")
+	}
+	p.upMu.Unlock()
+	p.upMu.Lock()
+	reserved := p.upDraining
+	p.upMu.Unlock()
+	if !reserved {
+		close(releaseWrite)
+		t.Fatal("keepalive did not reserve the connection against concurrent writers")
+	}
+	close(releaseWrite)
 	cancel()
 	select {
 	case <-done:
