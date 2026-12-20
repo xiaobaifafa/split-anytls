@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
+	"github.com/xiaobaifafa/split-anytls/session"
 )
 
 type policyDialTestConn struct {
