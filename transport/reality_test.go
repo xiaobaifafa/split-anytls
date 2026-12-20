@@ -140,9 +140,9 @@ func TestRealityServerHandshakeAgainstLoopbackTLS13Dest(t *testing.T) {
 		conn,err:=reality.Server(context.Background(),raw,cfg)
 		if err!=nil {serverDone<-err;return}
 		defer conn.Close()
-		buf:=make([]byte,64)
-		n,err:=conn.Read(buf)
-		if err==nil {_,err=conn.Write(buf[:n])}
+		buf:=make([]byte,len("offline-reality-tls13-loopback"))
+		_,err=io.ReadFull(conn,buf)
+		if err==nil {_,err=conn.Write(buf)}
 		serverDone<-err
 	}()
 
