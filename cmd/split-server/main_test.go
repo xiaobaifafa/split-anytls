@@ -63,3 +63,28 @@ func TestInvalidPaddingAndWildcardMeshRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestMeshEndpointsRequirePrivateOrLoopbackIPs(t *testing.T) {
+	secret := strings.Repeat("k", 32)
+	for _, tc := range []struct {
+		name, listen, remote string
+		wantErr bool
+	}{
+		{name: "public listen", listen: "8.8.8.8:19001", remote: "10.77.0.2:19001", wantErr: true},
+		{name: "public remote", listen: "10.77.0.1:19001", remote: "1.1.1.1:19001", wantErr: true},
+		{name: "hostname rejected", listen: "mesh.internal:19001", wantErr: true},
+		{name: "private IPv4", listen: "10.77.0.1:19001", remote: "10.77.0.2:19001"},
+		{name: "loopback IPv4", listen: "127.0.0.1:19001"},
+		{name: "loopback IPv6", listen: "[::1]:19001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateServerConfig(&ServerConfig{MeshListen: tc.listen, MeshRemote: tc.remote, MeshSecret: secret})
+			if tc.wantErr && err == nil {
+				t.Fatal("expected Mesh endpoint to be rejected")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("valid private/loopback Mesh endpoint rejected: %v", err)
+			}
+		})
+	}
+}
