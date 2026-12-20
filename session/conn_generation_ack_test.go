@@ -2,6 +2,8 @@ package session
 
 import (
 	"testing"
+	"net"
+	"time"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
 )
@@ -40,4 +42,25 @@ func TestAckSequenceComparisonAcrossUint32Wrap(t *testing.T) {
 	if got,ok := r.ValidateAndAck(1); !ok || got != 1 { t.Fatalf("wrapped ack = (%d,%v), want (1,true)", got,ok) }
 	frames := r.ReplayFrom(1)
 	if len(frames) != 0 { t.Fatalf("frames after wrapped ack = %+v, want none", frames) }
+}
+
+func TestAttachDownlinkRejectsStaleLastAckSeq(t *testing.T) {
+	mgr, s := newOpenAckTestSession(t)
+	defer mgr.Close()
+	for i:=0;i<4;i++ {
+		if _,err:=s.ringBuf.Append(&protocol.Frame{Cmd:protocol.CmdData,Payload:[]byte{byte(i)}});err!=nil {t.Fatal(err)}
+	}
+	if got,ok:=s.ringBuf.ValidateAndAck(3);!ok||got!=3 {t.Fatalf("seed ack=(%d,%v), want (3,true)",got,ok)}
+	client,server:=net.Pipe()
+	defer client.Close()
+	done:=make(chan struct{})
+	go func(){defer close(done);s.attachDownlink(server,2)}()
+	select {case <-done:case <-time.After(time.Second):t.Fatal("stale LastAckSeq did not reject downlink attach")}
+	s.downMu.Lock()
+	current:=s.downConn
+	s.downMu.Unlock()
+	if current!=nil {t.Fatal("stale LastAckSeq installed a downlink connection")}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	if _,err:=client.Read(b[:]);err==nil {t.Fatal("connection was not closed after stale LastAckSeq rejection")}
 }
