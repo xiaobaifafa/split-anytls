@@ -456,7 +456,8 @@ go func(c net.Conn) {
 defer func() { <-preAuthSem }()
 if realityCfg != nil {
 		realityConn, realityErr := reality.Server(context.Background(), c, realityCfg)
-		if realityErr != nil { return }
+		if realityErr != nil { _ = c.Close(); return }
+		if realityConn == nil { _ = c.Close(); return }
 		c = realityConn
 	}
 auth, err := transport.PeekAuthOrFallbackScoped(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecordForUser)
