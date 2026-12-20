@@ -347,6 +347,10 @@ func (c *SplitClient) dialTLS(reqCtx context.Context, ep PeerEndpoint, role uint
 		}
 		return nil, err
 	}
+	if err := dialCtx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 
 	var nonce [16]byte
 	_, _ = rand.Read(nonce[:])
