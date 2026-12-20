@@ -114,7 +114,7 @@ func (r *DownlinkRingBuffer) ValidateAndAck(ackSeq uint32) (uint32, bool) {
 		return 0, true
 	}
 	if seqAfter(ackSeq, r.lastAssigned) {
-		return r.lastAcked, !r.hasAcked
+		return r.lastAcked, false
 	}
 	if r.hasAcked {
 		if ackSeq == r.lastAcked {
