@@ -759,6 +759,15 @@ func (c *SplitClient) DialStream(ctx context.Context, netType uint8, host string
 	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		if openErr := st.openErr(); openErr != nil {
+			st.closeRemote(openErr)
+			return nil, 0, 0, openErr
+		}
+		select {
+		case <-st.openAck:
+			return st, uplink, egress, nil
+		default:
+		}
 		if err := ctx.Err(); err != nil {
 			lastErr = err
 			break
@@ -924,6 +933,19 @@ func (s *ClientStream) ackOpen() {
 	if s.openAck != nil {
 		s.openAckOnce.Do(func() { close(s.openAck) })
 	}
+}
+
+func (s *ClientStream) openErr() error {
+	if !s.remoteClosed.Load() {
+		return nil
+	}
+	s.errMu.Lock()
+	err := s.remoteErr
+	s.errMu.Unlock()
+	if err == nil {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (s *ClientStream) deliver(data []byte) {
