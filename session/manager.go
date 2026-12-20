@@ -294,11 +294,16 @@ func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
 		if sess.closed.Load() {
 			return
 		}
-		sess.touch()
-
 		if f.Cmd == protocol.CmdDrainConn {
 			return
 		}
+		if f.Cmd == protocol.CmdPaddingSync {
+			if sess.hasActiveStreams() {
+				sess.touch()
+			}
+			continue
+		}
+		sess.touch()
 
 		if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID {
 			if mesh := m.mesh.Load(); mesh != nil {
@@ -507,6 +512,13 @@ func (st *egressStream) closeConn() {
 
 func (s *Session) touch() {
 	s.lastActive.Store(time.Now().UnixNano())
+}
+
+func (s *Session) hasActiveStreams() bool {
+	s.streamMu.Lock()
+	n := len(s.streams)
+	s.streamMu.Unlock()
+	return n > 0
 }
 
 func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
