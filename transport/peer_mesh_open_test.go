@@ -24,6 +24,12 @@ func TestForwardOpenStreamUsesFreshMeshConnection(t *testing.T) {
 	}
 	defer mesh.Close()
 
+	// Seed the shard selected by the first SessionID with a half-open socket.
+	// OPEN_STREAM must bypass it and use a fresh authenticated connection.
+	staleConn, stalePeer := net.Pipe()
+	mesh.shards[1].conn = staleConn
+	defer stalePeer.Close()
+
 	for i := 0; i < 2; i++ {
 		accepted := make(chan error, 1)
 		go func() {
@@ -79,6 +85,15 @@ func TestForwardOpenStreamUsesFreshMeshConnection(t *testing.T) {
 		}
 		if err := mesh.Forward([16]byte{byte(i + 1)}, [16]byte{9}, frame); err != nil {
 			t.Fatalf("Forward attempt %d: %v", i, err)
+		}
+		if i == 0 {
+			_ = stalePeer.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			if _, err := stalePeer.Read(make([]byte, 1)); err == nil {
+				t.Fatal("OPEN_STREAM unexpectedly wrote to the seeded half-open shard")
+			} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				t.Fatalf("seeded half-open shard was closed or used: %v", err)
+			}
+			_ = stalePeer.SetReadDeadline(time.Time{})
 		}
 		select {
 		case err := <-accepted:
