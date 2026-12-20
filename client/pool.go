@@ -229,6 +229,9 @@ func (p *peerChannel) drainDuplexConn(conn net.Conn, gen uint64) {
 		p.upConn = nil
 		p.upShaper = nil
 		p.upIsDuplex = false
+		// The drain write is complete while upMu is still held. Do not leave
+		// the channel permanently marked as draining after detaching it.
+		p.upDraining = false
 	}
 	p.upMu.Unlock()
 }
