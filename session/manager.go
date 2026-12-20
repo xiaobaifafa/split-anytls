@@ -422,7 +422,9 @@ func (st *egressStream) addRecvCredit(delta uint32) {
 	st.mu.Unlock()
 }
 
-func (st *egressStream) popUp(mgr *Manager, userHash [16]byte) ([]byte, bool) {
+// popUp transfers a queued chunk to the writer without releasing its byte
+// reservation. The writer owns that reservation until Conn.Write returns.
+func (st *egressStream) popUp() ([]byte, bool) {
 	for {
 		st.mu.Lock()
 		if len(st.upQueue) > 0 {
@@ -431,7 +433,6 @@ func (st *egressStream) popUp(mgr *Manager, userHash [16]byte) ([]byte, bool) {
 			st.upQueue = st.upQueue[1:]
 			st.upQueuedB -= len(data)
 			st.mu.Unlock()
-			mgr.releaseUpBuf(userHash, len(data))
 			return data, true
 		}
 		if st.upClosed {
@@ -441,6 +442,17 @@ func (st *egressStream) popUp(mgr *Manager, userHash [16]byte) ([]byte, bool) {
 		st.mu.Unlock()
 		<-st.upNotify
 	}
+}
+
+// writeUpstreamChunk releases the reservation exactly once, after the write
+// completes or fails. closeAndDiscardUp only releases chunks still in the queue.
+func writeUpstreamChunk(conn net.Conn, data []byte, mgr *Manager, userHash [16]byte) (int, error) {
+	defer mgr.releaseUpBuf(userHash, len(data))
+	n, err := conn.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 func (st *egressStream) closeUp() {
@@ -678,11 +690,11 @@ func (s *Session) openEgressStream(st *egressStream, rawTarget []byte) {
 
 	go func() {
 		for {
-			data, ok := st.popUp(s.mgr, s.userHash)
+			data, ok := st.popUp()
 			if !ok {
 				break
 			}
-			n, wErr := conn.Write(data)
+			n, wErr := writeUpstreamChunk(conn, data, s.mgr, s.userHash)
 			if wErr != nil {
 				s.closeStreamObj(st, true)
 				return
