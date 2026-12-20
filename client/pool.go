@@ -590,6 +590,8 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 			if err != nil {
 				_, timedOut := err.(net.Error)
 				isTimeout := timedOut && err.(net.Error).Timeout()
+				fastStaleAckClose := !receivedFrame && lastSeq > 0 &&
+					time.Since(connStart) <= staleAckFastCloseWindow && isFastPeerClose(err)
 				if c.sessionEpoch.Load() == connEpoch {
 					if role == protocol.RoleDuplex {
 						if p.hasActiveDuplex(conn, gen) {
@@ -602,7 +604,7 @@ func (c *SplitClient) downlinkLoop(p *peerChannel) {
 						c.sendAckForPeer(p)
 					}
 
-					if !receivedFrame && lastSeq > 0 && time.Since(connStart) <= staleAckFastCloseWindow && isFastPeerClose(err) {
+					if fastStaleAckClose {
 						staleAckRejects++
 						if staleAckRejects >= staleAckCloseThreshold && c.resetSessionState(connEpoch) {
 							sessionReset = true
