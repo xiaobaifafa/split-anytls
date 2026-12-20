@@ -219,6 +219,7 @@ func TestPolicyKeepalivePaddingRunsOutsideUplinkLock(t *testing.T) {
 		peers: map[PeerID]*peerChannel{PeerA: p},
 	}
 	done := make(chan struct{})
+	c.wg.Add(1)
 	go func() {
 		c.uplinkMaintenanceLoop()
 		close(done)
