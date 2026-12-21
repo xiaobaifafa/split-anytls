@@ -241,6 +241,7 @@ func (m *Manager) getOrCreateSession(sessionID, userHash [16]byte) (*Session, bo
 		downNotify: make(chan struct{}, 1),
 		streams:    make(map[uint32]*egressStream),
 	}
+	s.downWindowRem.Store(int32(m.cfg.Padding.WindowPackets))
 	s.touch()
 	m.sessions[sessionID] = s
 	return s, true
@@ -411,8 +412,9 @@ type Session struct {
 	lastActive atomic.Int64
 	closed     atomic.Bool
 
-	ringBuf    *DownlinkRingBuffer
-	downNotify chan struct{}
+	ringBuf       *DownlinkRingBuffer
+	downNotify    chan struct{}
+	downWindowRem atomic.Int32
 
 	connGen atomic.Uint64
 
@@ -610,6 +612,7 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		_ = conn.Close()
 	}()
 
+	s.downWindowRem.Store(int32(s.mgr.cfg.Padding.WindowPackets))
 	shaper := protocol.NewShaper(s.mgr.cfg.Padding)
 
 	for {
@@ -632,6 +635,68 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		case <-s.downNotify:
 		}
 	}
+}
+
+func (s *Session) consumeDownWindow(n int) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := s.downWindowRem.Load()
+		if cur <= 0 {
+			return
+		}
+		next := cur - int32(n)
+		if next < 0 {
+			next = 0
+		}
+		if s.downWindowRem.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// enqueueDownlinkTCPData splits TCP downlink payloads according to the active
+// PaddingProfile BEFORE RingBuffer sequence assignment so each fragment receives
+// a unique monotonic Seq and works seamlessly with ACK, replay, and rotation.
+func (s *Session) enqueueDownlinkTCPData(streamID uint32, payload []byte) (int, error) {
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	pad := s.mgr.cfg.Padding
+	var chunks [][]byte
+	if pad.MaxSplit > 0 && len(payload) > pad.MaxSplit {
+		if !pad.StopAfterWindow {
+			chunks = protocol.SplitPayloadLimited(payload, pad, 0)
+		} else if rem := int(s.downWindowRem.Load()); rem > 0 {
+			chunks = protocol.SplitPayloadLimited(payload, pad, rem)
+			used := len(chunks)
+			if used > rem {
+				used = rem
+			}
+			s.consumeDownWindow(used)
+		} else {
+			chunks = [][]byte{payload}
+		}
+	} else {
+		if pad.StopAfterWindow && s.downWindowRem.Load() > 0 {
+			s.consumeDownWindow(1)
+		}
+		chunks = [][]byte{payload}
+	}
+
+	written := 0
+	for _, chunk := range chunks {
+		if err := s.enqueueDownlink(&protocol.Frame{
+			Cmd:      protocol.CmdData,
+			StreamID: streamID,
+			Payload:  chunk,
+		}); err != nil {
+			return written, err
+		}
+		written += len(chunk)
+	}
+	return written, nil
 }
 
 func (s *Session) enqueueDownlink(f *protocol.Frame) error {
@@ -862,31 +927,21 @@ func (s *Session) readTargetLoop(st *egressStream, conn net.Conn) {
 		}
 	}
 
-	smallBuf := make([]byte, 768)
-	largeBuf := make([]byte, 16384)
-	pktCount := 0
+	buf := make([]byte, 16384)
 
 	for {
-		buf := largeBuf
-		if pktCount < s.mgr.cfg.Padding.WindowPackets {
-			buf = smallBuf
-		}
 		n, err := conn.Read(buf)
 		if n > 0 {
-			pktCount++
 			s.touch()
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
 
-			if enqErr := s.enqueueDownlink(&protocol.Frame{
-				Cmd:      protocol.CmdData,
-				StreamID: st.id,
-				Payload:  payload,
-			}); enqErr != nil {
-				return
+			written, enqErr := s.enqueueDownlinkTCPData(st.id, payload)
+			if written > 0 && s.mgr.cfg.OnTraffic != nil {
+				s.mgr.cfg.OnTraffic(s.userHash, 0, int64(written))
 			}
-			if s.mgr.cfg.OnTraffic != nil {
-				s.mgr.cfg.OnTraffic(s.userHash, 0, int64(n))
+			if enqErr != nil {
+				return
 			}
 		}
 		if err != nil {

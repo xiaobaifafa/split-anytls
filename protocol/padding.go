@@ -157,6 +157,38 @@ func (s *Shaper) WriteShapedPacket(w io.Writer, f *Frame) error {
 	return WriteFrame(w, &out)
 }
 
+// SplitPayloadLimited splits a TCP payload into random [MinSplit, MaxSplit]
+// fragments. When maxChunks > 0, at most maxChunks leading fragments are split
+// and any remaining bytes are returned as a single trailing slice so callers
+// can bound shaping to a per-connection window. When maxChunks <= 0, the entire
+// slice is split.
+func SplitPayloadLimited(data []byte, p PaddingProfile, maxChunks int) [][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	if p.MaxSplit <= 0 || len(data) <= p.MaxSplit {
+		return [][]byte{data}
+	}
+	var out [][]byte
+	for len(data) > 0 {
+		if maxChunks > 0 && len(out) >= maxChunks {
+			out = append(out, data)
+			break
+		}
+		if len(data) <= p.MaxSplit {
+			out = append(out, data)
+			break
+		}
+		chunkSize := randRange(p.MinSplit, p.MaxSplit)
+		if chunkSize <= 0 || chunkSize > len(data) {
+			chunkSize = len(data)
+		}
+		out = append(out, data[:chunkSize])
+		data = data[chunkSize:]
+	}
+	return out
+}
+
 func (s *Shaper) WriteShaped(w io.Writer, f *Frame) error {
 	p := s.profile.Load().(PaddingProfile)
 	idx := int(s.pktSeq.Add(1))
@@ -167,29 +199,26 @@ func (s *Shaper) WriteShaped(w io.Writer, f *Frame) error {
 		return WriteFrame(w, &out)
 	}
 
+	// Sequenced downlink frames (Seq != 0) must be split prior to RingBuffer
+	// sequence assignment so every fragment carries a unique monotonic Seq and
+	// remains compatible with deduplication, ACK, and rotation replay.
 	if out.Cmd != CmdData || out.Seq != 0 || len(out.Payload) <= p.MaxSplit || p.MaxSplit <= 0 {
 		out.PadLen = uint16(randRange(p.MinPad, p.MaxPad))
 		return WriteFrame(w, &out)
 	}
 
-	data := out.Payload
-	for len(data) > 0 {
-		chunkSize := randRange(p.MinSplit, p.MaxSplit)
-		if chunkSize <= 0 || chunkSize > len(data) {
-			chunkSize = len(data)
-		}
+	for _, chunk := range SplitPayloadLimited(out.Payload, p, 0) {
 		part := &Frame{
 			Cmd:        out.Cmd,
 			TargetPeer: out.TargetPeer,
 			StreamID:   out.StreamID,
 			Seq:        out.Seq,
-			Payload:    data[:chunkSize],
+			Payload:    chunk,
 			PadLen:     uint16(randRange(p.MinPad, p.MaxPad)),
 		}
 		if err := WriteFrame(w, part); err != nil {
 			return err
 		}
-		data = data[chunkSize:]
 	}
 	return nil
 }
@@ -200,11 +229,8 @@ func randRange(minVal, maxVal int) int {
 	}
 	var b [4]byte
 	_, _ = rand.Read(b[:])
-	n := int(binary.BigEndian.Uint32(b[:]))
-	if n < 0 {
-		n = -n
-	}
-	return minVal + n%(maxVal-minVal+1)
+	span := uint32(maxVal - minVal + 1)
+	return minVal + int(binary.BigEndian.Uint32(b[:])%span)
 }
 
 type TargetAddr struct {

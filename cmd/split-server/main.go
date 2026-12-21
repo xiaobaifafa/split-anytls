@@ -44,6 +44,7 @@ SecurityMode    string                  `json:"security_mode"`
 Reality         protocol.RealityModeConfig `json:"reality"`
 TLSCert         string                  `json:"tls_cert"`
 TLSKey          string                  `json:"tls_key"`
+TLSALPN         []string                `json:"tls_alpn,omitempty"`
 Fallback        string                  `json:"fallback"`
 MeshListen      string                  `json:"mesh_listen"`
 MeshRemote      string                  `json:"mesh_remote"`
@@ -52,6 +53,7 @@ AdminListen     string                  `json:"admin_listen"`
 AdminToken      string                  `json:"admin_token"`
 MaxConns        int                     `json:"max_conns"`
 MaxPreAuthConns int                     `json:"max_pre_auth_conns"`
+MaxPreAuthPerIP int                     `json:"max_pre_auth_per_ip"`
 SessionIdleSec  int                     `json:"session_idle_sec"`
 DownBufBytes    int                     `json:"down_buf_bytes"`
 Padding         protocol.PaddingProfile `json:"padding"`
@@ -377,6 +379,9 @@ cfg.MaxConns = defaultMaxConns
 if cfg.MaxPreAuthConns <= 0 {
 cfg.MaxPreAuthConns = defaultMaxPreAuthConns
 }
+if cfg.MaxPreAuthPerIP <= 0 {
+cfg.MaxPreAuthPerIP = transport.DefaultMaxPreAuthPerIP
+}
 if cfg.Padding == (protocol.PaddingProfile{}) {
 cfg.Padding = protocol.DefaultPaddingProfile()
 }
@@ -428,16 +433,23 @@ if securityMode == "reality" {
 	reality.DetectPostHandshakeRecordsLens(realityCfg)
 	ln, err = net.Listen("tcp", cfg.Listen)
 } else {
-	tlsCfg := &tls.Config{GetCertificate: reloader.getCertificate, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	alpn := cfg.TLSALPN
+	if len(alpn) == 0 {
+		alpn = []string{"http/1.1"}
+	}
+	tlsCfg := &tls.Config{GetCertificate: reloader.getCertificate, MinVersion: tls.VersionTLS12, NextProtos: alpn}
 	ln, err = tls.Listen("tcp", cfg.Listen, tlsCfg)
 }
 if err != nil { log.Fatalf("%s listen on %s failed: %v", securityMode, cfg.Listen, err) }
 
-preAuthSem := make(chan struct{}, cfg.MaxPreAuthConns)
+serverCtx, serverCancel := context.WithCancel(context.Background())
+defer serverCancel()
+
+preAuthGuard := transport.NewPreAuthGuard(cfg.MaxPreAuthConns, cfg.MaxPreAuthPerIP)
 connSem := make(chan struct{}, cfg.MaxConns)
 
-log.Printf("[SPLIT-SERVER] Peer=%d security=%s listen=%s mesh=%s->%s fallback=%s users=%d maxConns=%d",
-cfg.PeerID, securityMode, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users), cfg.MaxConns)
+log.Printf("[SPLIT-SERVER] Peer=%d security=%s listen=%s mesh=%s->%s fallback=%s users=%d maxConns=%d maxPreAuth=%d maxPreAuthPerIP=%d",
+cfg.PeerID, securityMode, cfg.Listen, cfg.MeshListen, cfg.MeshRemote, cfg.Fallback, len(cfg.Users), cfg.MaxConns, cfg.MaxPreAuthConns, cfg.MaxPreAuthPerIP)
 
 go func() {
 for {
@@ -445,34 +457,13 @@ conn, err := ln.Accept()
 if err != nil {
 return
 }
-select {
-case preAuthSem <- struct{}{}:
-default:
+releasePreAuth, ok := preAuthGuard.Acquire(conn.RemoteAddr())
+if !ok {
 _ = conn.Close()
 continue
 }
 
-go func(c net.Conn) {
-defer func() { <-preAuthSem }()
-if realityCfg != nil {
-		realityConn, realityErr := reality.Server(context.Background(), c, realityCfg)
-		if realityErr != nil { _ = c.Close(); return }
-		if realityConn == nil { _ = c.Close(); return }
-		c = realityConn
-	}
-auth, err := transport.PeekAuthOrFallbackScoped(c, cfg.Fallback, users.LookupPSK, replay.CheckAndRecordForUser)
-if err != nil {
-return
-}
-select {
-case connSem <- struct{}{}:
-default:
-_ = c.Close()
-return
-}
-defer func() { <-connSem }()
-mgr.HandleClientConn(c, auth)
-}(conn)
+go handleAcceptedConn(serverCtx, conn, releasePreAuth, realityCfg, cfg.Fallback, cfg.PeerID, users, replay, connSem, mgr)
 }
 }()
 
@@ -481,10 +472,46 @@ signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 sig := <-sigCh
 log.Printf("[SPLIT-SERVER] received signal %v, shutting down...", sig)
 
+serverCancel()
 _ = ln.Close()
 if adminSrv != nil {
 ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 _ = adminSrv.Shutdown(ctx)
 cancel()
 }
+}
+
+func handleAcceptedConn(
+	serverCtx context.Context,
+	c net.Conn,
+	releasePreAuth func(),
+	realityCfg *reality.Config,
+	fallback string,
+	peerID uint8,
+	users *protocol.UserStore,
+	replay *protocol.ReplayCache,
+	connSem chan struct{},
+	mgr *session.Manager,
+) {
+	defer releasePreAuth()
+	if realityCfg != nil {
+		realityConn, realityErr := transport.AcceptRealityServer(serverCtx, c, realityCfg, 0, 0)
+		if realityErr != nil {
+			return
+		}
+		c = realityConn
+	}
+	auth, err := transport.PeekAuthOrFallbackForPeer(c, fallback, peerID, users.LookupPSK, replay.CheckAndRecordForUser)
+	releasePreAuth()
+	if err != nil {
+		return
+	}
+	select {
+	case connSem <- struct{}{}:
+	default:
+		_ = c.Close()
+		return
+	}
+	defer func() { <-connSem }()
+	mgr.HandleClientConn(c, auth)
 }

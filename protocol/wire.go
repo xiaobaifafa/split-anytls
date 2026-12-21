@@ -2,14 +2,15 @@ package protocol
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/hkdf"
-	"time"
 )
 
 const (
@@ -19,6 +20,7 @@ const (
 	FrameHeaderSize       = 14
 	MaxPayloadSize        = 32768
 	MaxPadSize            = 4096
+	MaxAuthPadSize        = 1024
 
 	RoleUp     uint8 = 0x01
 	RoleDown   uint8 = 0x02
@@ -39,6 +41,10 @@ const (
 
 	FlagEnablePadding  uint16 = 1 << 0
 	FlagRequestPadSync uint16 = 1 << 1
+	FlagPeerMask       uint16 = 0x000C
+	FlagPeerShift             = 2
+	FlagAuthPadMask    uint16 = 0xFFF0
+	FlagAuthPadShift          = 4
 )
 
 var (
@@ -52,6 +58,7 @@ var (
 	ErrPadTooLarge       = errors.New("protocol: padding exceeds limit")
 	ErrInvalidCmd        = errors.New("protocol: unknown frame command")
 	ErrInvalidTargetPeer = errors.New("protocol: invalid target peer")
+	ErrPeerMismatch      = errors.New("protocol: auth target peer mismatch")
 )
 
 var discardPadPool = sync.Pool{
@@ -101,6 +108,51 @@ func (h *AuthHeader) Encode(psk []byte) [AuthHeaderSize]byte {
 	return buf
 }
 
+// TargetPeer returns the HMAC-authenticated peer binding stored in Flags (0=unbound, 1=PeerA, 2=PeerB).
+func (h *AuthHeader) TargetPeer() uint8 {
+	return uint8((h.Flags & FlagPeerMask) >> FlagPeerShift)
+}
+
+// SetTargetPeer binds the AuthHeader to a specific peer (PeerLocal/PeerA/PeerB) in Flags.
+func (h *AuthHeader) SetTargetPeer(peerID uint8) {
+	if peerID > PeerB {
+		peerID = PeerLocal
+	}
+	h.Flags = (h.Flags &^ FlagPeerMask) | (uint16(peerID) << FlagPeerShift)
+}
+
+// AuthPadLen returns the HMAC-authenticated trailing auth padding length encoded in Flags.
+func (h *AuthHeader) AuthPadLen() uint16 {
+	return (h.Flags & FlagAuthPadMask) >> FlagAuthPadShift
+}
+
+// SetAuthPadLen stores the trailing auth padding length (0..MaxAuthPadSize) in Flags.
+func (h *AuthHeader) SetAuthPadLen(padLen uint16) {
+	if int(padLen) > MaxAuthPadSize {
+		padLen = MaxAuthPadSize
+	}
+	h.Flags = (h.Flags &^ FlagAuthPadMask) | (padLen << FlagAuthPadShift)
+}
+
+// EncodeWithPadding encodes the 80-byte AuthHeader together with padLen random
+// trailing bytes into a single slice so the first TLS Application Data record
+// has randomized length rather than a fixed 80-byte fingerprint.
+func (h *AuthHeader) EncodeWithPadding(psk []byte, padLen uint16) ([]byte, error) {
+	if int(padLen) > MaxAuthPadSize {
+		return nil, ErrPadTooLarge
+	}
+	h.SetAuthPadLen(padLen)
+	raw := h.Encode(psk)
+	out := make([]byte, AuthHeaderSize+int(padLen))
+	copy(out[:AuthHeaderSize], raw[:])
+	if padLen > 0 {
+		if _, err := rand.Read(out[AuthHeaderSize:]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // DecodeAndVerifyAuth 兼容旧签名的鉴权入口
 func DecodeAndVerifyAuth(
 	raw []byte,
@@ -122,6 +174,17 @@ func DecodeAndVerifyAuthScoped(
 	lookupPSK func([16]byte) ([]byte, bool),
 	checkReplay func(userHash, nonce [16]byte) bool,
 ) (*AuthHeader, error) {
+	return DecodeAndVerifyAuthForPeer(raw, PeerLocal, lookupPSK, checkReplay)
+}
+
+// DecodeAndVerifyAuthForPeer 除完整鉴权外，还校验 Flags 中受 HMAC 保护的 TargetPeer 与
+// AuthPadLen 合法性；当服务端传入非零 expectedPeerID 且客户端绑定了不同 peer 时拒绝跨节点重放。
+func DecodeAndVerifyAuthForPeer(
+	raw []byte,
+	expectedPeerID uint8,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+) (*AuthHeader, error) {
 	if len(raw) != AuthHeaderSize {
 		return nil, ErrInvalidAuthLen
 	}
@@ -131,6 +194,15 @@ func DecodeAndVerifyAuthScoped(
 	role := raw[56]
 	if role != RoleUp && role != RoleDown && role != RoleDuplex {
 		return nil, ErrInvalidRole
+	}
+	flags := binary.BigEndian.Uint16(raw[58:60])
+	targetPeer := uint8((flags & FlagPeerMask) >> FlagPeerShift)
+	if targetPeer > PeerB {
+		return nil, ErrInvalidTargetPeer
+	}
+	authPadLen := (flags & FlagAuthPadMask) >> FlagAuthPadShift
+	if int(authPadLen) > MaxAuthPadSize {
+		return nil, ErrPadTooLarge
 	}
 
 	ts := int64(binary.BigEndian.Uint64(raw[16:24]))
@@ -154,7 +226,9 @@ func DecodeAndVerifyAuthScoped(
 	}
 
 	key, err := deriveSessionKey(psk, sessionID)
-	if err != nil { return nil, ErrInvalidAuth }
+	if err != nil {
+		return nil, ErrInvalidAuth
+	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(raw[0:64])
 	expected := mac.Sum(nil)[:16]
@@ -162,7 +236,12 @@ func DecodeAndVerifyAuthScoped(
 		return nil, ErrInvalidAuth
 	}
 
-	// 严格在 HMAC 验证通过后再记录 Nonce，防止未鉴权攻击者污染防重放表
+	// 校验跨节点重放：客户端在 HMAC 内绑定了目标节点且与当前节点不符时立即拒绝
+	if expectedPeerID != PeerLocal && targetPeer != PeerLocal && targetPeer != expectedPeerID {
+		return nil, ErrPeerMismatch
+	}
+
+	// 严格在 HMAC 与节点绑定验证通过后再记录 Nonce，防止未鉴权攻击者或错节点重放污染防重放表
 	if checkReplay != nil && !checkReplay(userHash, nonce) {
 		return nil, ErrReplayDetected
 	}
@@ -174,7 +253,7 @@ func DecodeAndVerifyAuthScoped(
 		SessionID:  sessionID,
 		Role:       role,
 		Version:    raw[57],
-		Flags:      binary.BigEndian.Uint16(raw[58:60]),
+		Flags:      flags,
 		LastAckSeq: binary.BigEndian.Uint32(raw[60:64]),
 		AuthTag:    authTag,
 	}, nil

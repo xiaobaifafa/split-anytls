@@ -450,3 +450,38 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	return nil
 }
+
+// RequestedPeerSecurityMode inspects raw policy JSON (even if full policy
+// validation failed on another field) and returns the normalized security_mode
+// requested for peerID ("tls", "reality", or "" if absent/unparseable).
+// Downstream servers can use this to fail-closed rather than silently
+// downgrading a REALITY peer to plain TLS when policy validation fails.
+func RequestedPeerSecurityMode(rawJSON []byte, peerID uint8) string {
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var partial struct {
+		Peers struct {
+			PeerA struct {
+				SecurityMode string `json:"security_mode"`
+			} `json:"peer_a"`
+			PeerB struct {
+				SecurityMode string `json:"security_mode"`
+			} `json:"peer_b"`
+		} `json:"peers"`
+	}
+	if err := json.Unmarshal(trimmed, &partial); err != nil {
+		return ""
+	}
+	var mode string
+	switch peerID {
+	case PeerA:
+		mode = partial.Peers.PeerA.SecurityMode
+	case PeerB:
+		mode = partial.Peers.PeerB.SecurityMode
+	default:
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(mode))
+}

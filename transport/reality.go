@@ -1,6 +1,8 @@
 package transport
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -50,4 +52,33 @@ func BuildRealityServerConfig(cfg protocol.RealityModeConfig) (*reality.Config, 
 		MaxTimeDiff: 60 * time.Second,
 		SessionTicketsDisabled: true,
 	}, nil
+}
+
+// AcceptRealityServer performs a REALITY server handshake using ActivityConn so
+// slowloris handshakes and decoy proxy splices are bounded by idle and total
+// timeouts without cutting off active decoy browsing after a fixed short timer.
+// Once a legitimate REALITY client finishes the handshake, pre-auth deadlines
+// are cleared immediately before returning the authenticated connection.
+func AcceptRealityServer(
+	ctx context.Context,
+	raw net.Conn,
+	cfg *reality.Config,
+	idleTimeout time.Duration,
+	maxProxyDuration time.Duration,
+) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wrapped := NewActivityConn(raw, idleTimeout, maxProxyDuration)
+	rConn, err := reality.Server(ctx, wrapped, cfg)
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	if rConn == nil {
+		_ = raw.Close()
+		return nil, errors.New("transport: reality server returned nil connection")
+	}
+	wrapped.Disable()
+	return rConn, nil
 }

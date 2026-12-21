@@ -1,13 +1,18 @@
 package main
 
 import (
-	"strings"
-	"testing"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"net"
+	"strings"
+	"testing"
+	"time"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
+	"github.com/xiaobaifafa/split-anytls/session"
+	"github.com/xiaobaifafa/split-anytls/transport"
 )
 
 func TestMeshEmptySecretRejected(t *testing.T) {
@@ -116,5 +121,77 @@ func TestSecurityModeValidation(t *testing.T) {
 	cfg.Reality.PrivateKey = "invalid"
 	if err := validateServerConfig(cfg); err == nil {
 		t.Fatal("invalid REALITY private key was accepted")
+	}
+}
+
+func TestHandleAcceptedConnReleasesPreAuthBeforeSession(t *testing.T) {
+	psk := []byte("split-server-preauth-release-psk")
+	users := protocol.NewUserStore()
+	users.ReplaceAll([]protocol.User{{ID: "u1", PSK: psk}})
+	replay := protocol.NewReplayCache(2*time.Minute, 1000)
+	defer replay.Close()
+
+	mgr := session.NewManager(session.ManagerConfig{LocalPeerID: protocol.PeerA})
+	defer mgr.Close()
+
+	guard := transport.NewPreAuthGuard(1, 1) // Only 1 pre-auth slot total!
+	connSem := make(chan struct{}, 4)        // Higher authenticated session cap.
+
+	client1, server1 := net.Pipe()
+	defer client1.Close()
+
+	rel1, ok := guard.Acquire(&net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 50001})
+	if !ok {
+		t.Fatal("initial pre-auth acquire failed")
+	}
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		handleAcceptedConn(context.Background(), server1, rel1, nil, "", protocol.PeerA, users, replay, connSem, mgr)
+	}()
+
+	var nonce1, sid1 [16]byte
+	_, _ = rand.Read(nonce1[:])
+	_, _ = rand.Read(sid1[:])
+	hdr1 := &protocol.AuthHeader{
+		UserHash:  protocol.DeriveUserHash(psk),
+		Timestamp: time.Now().Unix(),
+		Nonce:     nonce1,
+		SessionID: sid1,
+		Role:      protocol.RoleUp,
+		Version:   protocol.VersionV2,
+	}
+	hdr1.SetTargetPeer(protocol.PeerA)
+	pkt1, err := hdr1.EncodeWithPadding(psk, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client1.Write(pkt1); err != nil {
+		t.Fatal(err)
+	}
+
+	// While session 1 remains open and active, the single pre-auth slot MUST be released!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if active, _ := guard.Stats(); active == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active, _ := guard.Stats(); active != 0 {
+		t.Fatalf("pre-auth slot leaked while authenticated session remained open: active=%d", active)
+	}
+	if len(connSem) != 1 {
+		t.Fatalf("expected authenticated connSem=1, got %d", len(connSem))
+	}
+
+	_ = client1.Close()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("authenticated handler did not exit after client close")
+	}
+	if len(connSem) != 0 {
+		t.Fatalf("connSem leaked after session exit: %d", len(connSem))
 	}
 }

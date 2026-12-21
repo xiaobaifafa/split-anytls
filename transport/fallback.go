@@ -3,9 +3,11 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
@@ -17,6 +19,8 @@ const (
 	DefaultHandshakeTimeout  = 5 * time.Second
 	firstReadTotalTimeout    = DefaultAuthHeaderTimeout
 	fallbackHalfCloseDrain = 5 * time.Second
+	DefaultFallbackIdle    = 30 * time.Second
+	DefaultFallbackMaxDur  = 5 * time.Minute
 )
 
 var fallbackSem = make(chan struct{}, MaxConcurrentFallbacks)
@@ -52,7 +56,8 @@ func (c *PrefixConn) CloseWrite() error {
 var httpPrefixes = [][]byte{
 	[]byte("GET "), []byte("POST"), []byte("HEAD"),
 	[]byte("PUT "), []byte("DELE"), []byte("OPTI"),
-	[]byte("PATC"), []byte("PRI "),
+	[]byte("PATC"), []byte("CONN"), []byte("TRAC"),
+	[]byte("PRI "),
 }
 
 func looksLikeHTTP(b []byte) bool {
@@ -112,6 +117,31 @@ func PeekAuthOrFallbackScopedWithTimeout(
 	checkReplay func(userHash, nonce [16]byte) bool,
 	headerTimeout time.Duration,
 ) (*protocol.AuthHeader, error) {
+	return PeekAuthOrFallbackForPeerWithTimeout(conn, fallbackTarget, protocol.PeerLocal, lookupPSK, checkReplay, headerTimeout)
+}
+
+// PeekAuthOrFallbackForPeer verifies AuthHeader with optional peer binding
+// (rejecting cross-peer replays when localPeerID != 0 and the client bound a
+// different peer) and consumes any HMAC-authenticated trailing auth padding.
+func PeekAuthOrFallbackForPeer(
+	conn net.Conn,
+	fallbackTarget string,
+	localPeerID uint8,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+) (*protocol.AuthHeader, error) {
+	return PeekAuthOrFallbackForPeerWithTimeout(conn, fallbackTarget, localPeerID, lookupPSK, checkReplay, DefaultAuthHeaderTimeout)
+}
+
+// PeekAuthOrFallbackForPeerWithTimeout allows tests to inject a shorter header window.
+func PeekAuthOrFallbackForPeerWithTimeout(
+	conn net.Conn,
+	fallbackTarget string,
+	localPeerID uint8,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+	headerTimeout time.Duration,
+) (*protocol.AuthHeader, error) {
 	if err := completeHandshake(conn); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -141,6 +171,16 @@ func PeekAuthOrFallbackScopedWithTimeout(
 				go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
 				return nil, io.EOF
 			}
+			if n >= 60 {
+				flags := binary.BigEndian.Uint16(buf[58:60])
+				tp := uint8((flags & protocol.FlagPeerMask) >> protocol.FlagPeerShift)
+				ap := (flags & protocol.FlagAuthPadMask) >> protocol.FlagAuthPadShift
+				if tp > protocol.PeerB || int(ap) > protocol.MaxAuthPadSize {
+					_ = conn.SetReadDeadline(time.Time{})
+					go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
+					return nil, io.EOF
+				}
+			}
 		}
 		if readErr != nil {
 			break
@@ -154,13 +194,37 @@ func PeekAuthOrFallbackScopedWithTimeout(
 	}
 
 	if n == protocol.AuthHeaderSize {
-		if auth, err := protocol.DecodeAndVerifyAuthScoped(buf, lookupPSK, checkReplay); err == nil {
+		if auth, err := protocol.DecodeAndVerifyAuthForPeer(buf, localPeerID, lookupPSK, checkReplay); err == nil {
+			if padLen := int(auth.AuthPadLen()); padLen > 0 {
+				_ = conn.SetReadDeadline(time.Now().Add(headerTimeout))
+				padErr := discardExact(conn, padLen)
+				_ = conn.SetReadDeadline(time.Time{})
+				if padErr != nil {
+					_ = conn.Close()
+					return nil, padErr
+				}
+			}
 			return auth, nil
 		}
 	}
 
 	go spliceFallback(&PrefixConn{Conn: conn, prefix: buf[:n]}, fallbackTarget)
 	return nil, io.EOF
+}
+
+func discardExact(r io.Reader, n int) error {
+	var scratch [protocol.MaxAuthPadSize]byte
+	for n > 0 {
+		chunk := n
+		if chunk > len(scratch) {
+			chunk = len(scratch)
+		}
+		if _, err := io.ReadFull(r, scratch[:chunk]); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
 }
 
 func dialFallback(target string) (net.Conn, error) {
@@ -179,7 +243,41 @@ func closeWriteIfSupported(c net.Conn) {
 	}
 }
 
+func copyWithDeadlines(dst, src net.Conn, idle time.Duration, hardAt time.Time, drainAt *atomic.Int64) {
+	buf := make([]byte, 32*1024)
+	for {
+		dl := time.Now().Add(idle)
+		if !hardAt.IsZero() && hardAt.Before(dl) {
+			dl = hardAt
+		}
+		if d := drainAt.Load(); d > 0 {
+			if dt := time.Unix(0, d); dt.Before(dl) {
+				dl = dt
+			}
+		}
+		_ = src.SetReadDeadline(dl)
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			wdl := time.Now().Add(idle)
+			if !hardAt.IsZero() && hardAt.Before(wdl) {
+				wdl = hardAt
+			}
+			_ = dst.SetWriteDeadline(wdl)
+			if err := writeFull(dst, buf[:n]); err != nil {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
 func spliceFallback(clientConn net.Conn, target string) {
+	spliceFallbackWithTimeouts(clientConn, target, DefaultFallbackIdle, DefaultFallbackMaxDur)
+}
+
+func spliceFallbackWithTimeouts(clientConn net.Conn, target string, idle, maxDur time.Duration) {
 	defer clientConn.Close()
 
 	select {
@@ -195,27 +293,47 @@ func spliceFallback(clientConn net.Conn, target string) {
 	}
 	defer backend.Close()
 
+	if idle <= 0 {
+		idle = DefaultFallbackIdle
+	}
+	if maxDur <= 0 {
+		maxDur = DefaultFallbackMaxDur
+	}
+	hardAt := time.Now().Add(maxDur)
+	hardTimer := time.AfterFunc(maxDur, func() {
+		now := time.Now()
+		_ = clientConn.SetDeadline(now)
+		_ = backend.SetDeadline(now)
+	})
+	defer hardTimer.Stop()
+
+	var c2bDrain atomic.Int64
+	var b2cDrain atomic.Int64
 	c2bDone := make(chan struct{})
 	b2cDone := make(chan struct{})
 
 	go func() {
 		defer close(c2bDone)
-		_, _ = io.Copy(backend, clientConn)
+		copyWithDeadlines(backend, clientConn, idle, hardAt, &c2bDrain)
 		closeWriteIfSupported(backend)
 	}()
 
 	go func() {
 		defer close(b2cDone)
-		_, _ = io.Copy(clientConn, backend)
+		copyWithDeadlines(clientConn, backend, idle, hardAt, &b2cDrain)
 		closeWriteIfSupported(clientConn)
 	}()
 
 	select {
 	case <-c2bDone:
-		_ = backend.SetReadDeadline(time.Now().Add(fallbackHalfCloseDrain))
+		dl := time.Now().Add(fallbackHalfCloseDrain)
+		b2cDrain.Store(dl.UnixNano())
+		_ = backend.SetReadDeadline(dl)
 		<-b2cDone
 	case <-b2cDone:
-		_ = clientConn.SetReadDeadline(time.Now().Add(fallbackHalfCloseDrain))
+		dl := time.Now().Add(fallbackHalfCloseDrain)
+		c2bDrain.Store(dl.UnixNano())
+		_ = clientConn.SetReadDeadline(dl)
 		<-c2bDone
 	}
 }

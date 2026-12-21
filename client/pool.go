@@ -372,13 +372,37 @@ func (c *SplitClient) dialTLSWithEpoch(reqCtx context.Context, ep PeerEndpoint, 
 		Nonce:      nonce,
 		SessionID:  c.sessionID,
 		Role:       role,
-		Version:    protocol.VersionV1,
+		Version:    protocol.VersionV2,
 		LastAckSeq: lastAckSeq,
 	}
-	raw := hdr.Encode(c.cfg.PSK)
+	if ep.ID == PeerA || ep.ID == PeerB {
+		hdr.SetTargetPeer(uint8(ep.ID))
+	}
+	var authPadLen uint16
+	if c.policy != nil && c.policy.Padding.MaxPad > 0 {
+		minPad := c.policy.Padding.MinPad
+		maxPad := c.policy.Padding.MaxPad
+		if minPad < 0 {
+			minPad = 0
+		}
+		if maxPad > protocol.MaxAuthPadSize {
+			maxPad = protocol.MaxAuthPadSize
+		}
+		if minPad > maxPad {
+			minPad = maxPad
+		}
+		if maxPad > 0 {
+			authPadLen = uint16(minPad + randIntN(maxPad-minPad+1))
+		}
+	}
+	packet, encErr := hdr.EncodeWithPadding(c.cfg.PSK, authPadLen)
+	if encErr != nil {
+		_ = conn.Close()
+		return nil, epoch, encErr
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	stopWriteCancel := armWriteCancellation(dialCtx, conn)
-	authErr := writeFull(conn, raw[:])
+	authErr := writeFull(conn, packet)
 	stopWriteCancel()
 	if authErr != nil {
 		_ = conn.Close()
