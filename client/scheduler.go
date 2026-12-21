@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ const (
 	RoleModeRandomAlternate = "random_alternate"
 	RoleModeStickyDaily     = "sticky_daily"
 	RoleModeRandom          = "random"
+	RoleModeFixedAUpBDown   = "fixed_a_up_b_down"
+	RoleModeFixedBUpADown   = "fixed_b_up_a_down"
 )
 
 type PeerScheduler struct {
@@ -36,6 +39,7 @@ type PeerScheduler struct {
 }
 
 func NewPeerScheduler(daySalt [16]byte, roleMode string, udpSticky bool) *PeerScheduler {
+	roleMode = strings.ToLower(strings.TrimSpace(roleMode))
 	if roleMode == "" {
 		roleMode = RoleModeRandomAlternate
 	}
@@ -89,6 +93,10 @@ func (s *PeerScheduler) SelectPath(rootDomain string) (uplink PeerID, egress Pee
 	}
 
 	switch s.roleMode {
+	case RoleModeFixedAUpBDown:
+		return PeerA, PeerB, false
+	case RoleModeFixedBUpADown:
+		return PeerB, PeerA, false
 	case RoleModeRandomAlternate:
 		return s.nextRandomAlternate()
 	case RoleModeRandom:
@@ -110,6 +118,12 @@ func (s *PeerScheduler) SelectUDPPath(host string, port uint16) (uplink PeerID, 
 	}
 	if !aOK && bOK {
 		return PeerB, PeerB, true
+	}
+	if s.roleMode == RoleModeFixedAUpBDown {
+		return PeerA, PeerB, false
+	}
+	if s.roleMode == RoleModeFixedBUpADown {
+		return PeerB, PeerA, false
 	}
 	if s.roleMode == "" || s.udpSticky {
 		return s.hashSplit(fmt.Sprintf("udp:%s:%d", host, port))

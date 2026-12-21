@@ -201,7 +201,7 @@ func (p *SplitPolicy) Validate() error {
 		return fmt.Errorf("%w: session.down_buf_bytes must be > 0", ErrInvalidSplitPolicy)
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Scheduler.RoleMode)) {
-	case "random_alternate", "sticky_daily", "random":
+	case "random_alternate", "sticky_daily", "random", "fixed_a_up_b_down", "fixed_b_up_a_down":
 	default:
 		return fmt.Errorf("%w: unsupported scheduler.role_mode %q", ErrInvalidSplitPolicy, p.Scheduler.RoleMode)
 	}

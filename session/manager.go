@@ -21,6 +21,7 @@ const (
 	DefaultMaxUserUpBufBytes     = 32 << 20    // 单用户上行队列内存预算 32MB
 	DefaultMaxGlobalDownBufBytes = 128 << 20   // 全局下行续传总内存预算 128MB
 	DefaultSessionIdleTTL        = 90 * time.Second
+	DefaultActiveStreamIdleTTL   = 2 * time.Hour
 	DefaultDialTimeout           = 8 * time.Second
 	DefaultUDPIdleTimeout        = 60 * time.Second
 	DefaultMaxSessions           = 4096
@@ -317,8 +318,11 @@ func (m *Manager) readUplinkLoop(conn net.Conn, sess *Session) {
 			return
 		}
 		if f.Cmd == protocol.CmdPaddingSync {
-			if sess.hasActiveStreams() {
-				sess.touch()
+			sess.touch()
+			if f.TargetPeer != 0 && f.TargetPeer != m.cfg.LocalPeerID {
+				if mesh := m.mesh.Load(); mesh != nil {
+					_ = mesh.Forward(sess.id, sess.userHash, f)
+				}
 			}
 			continue
 		}
@@ -353,12 +357,22 @@ func (m *Manager) reapIdleLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			cutoff := time.Now().Add(-m.cfg.SessionIdle).UnixNano()
+			now := time.Now()
+			cutoff := now.Add(-m.cfg.SessionIdle).UnixNano()
+			activeIdle := m.cfg.SessionIdle
+			if activeIdle < DefaultActiveStreamIdleTTL {
+				activeIdle = DefaultActiveStreamIdleTTL
+			}
+			activeCutoff := now.Add(-activeIdle).UnixNano()
 			var expired []*Session
 
 			m.mu.Lock()
 			for id, s := range m.sessions {
-				if s.lastActive.Load() < cutoff {
+				limit := cutoff
+				if s.hasActiveStreams() && s.hasAttachedDownlink() {
+					limit = activeCutoff
+				}
+				if s.lastActive.Load() < limit {
 					expired = append(expired, s)
 					delete(m.sessions, id)
 				}
@@ -547,6 +561,13 @@ func (s *Session) hasActiveStreams() bool {
 	return n > 0
 }
 
+func (s *Session) hasAttachedDownlink() bool {
+	s.downMu.Lock()
+	attached := s.downConn != nil
+	s.downMu.Unlock()
+	return attached
+}
+
 func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 	if s.closed.Load() {
 		_ = conn.Close()
@@ -638,13 +659,21 @@ func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
 		return
 	}
 	switch f.Cmd {
+	case protocol.CmdPaddingSync:
+		s.touch()
+
 	case protocol.CmdAckSeq:
 		ack, err := DecodeUint32(f.Payload)
 		if err != nil {
 			s.closeAll()
 			return
 		}
-		if _, ok := s.ringBuf.ValidateAndAck(ack); !ok {
+		if _, ok, reason := s.ringBuf.ValidateAndAckDetailed(ack); !ok {
+			// Delayed out-of-order ACK from the slower uplink peer during a
+			// downlink reconnect must not kill an otherwise healthy session.
+			if reason == "ack_rollback" {
+				return
+			}
 			s.closeAll()
 			return
 		}

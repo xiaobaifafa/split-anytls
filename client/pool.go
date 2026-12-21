@@ -1026,11 +1026,19 @@ func (c *SplitClient) uplinkMaintenanceLoop() {
 				if !keepalive {
 					continue
 				}
+				targetPeer := protocol.PeerLocal
+				if c.sched != nil {
+					if p.ep.ID == PeerA && c.sched.IsAlive(PeerB) {
+						targetPeer = uint8(PeerB)
+					} else if p.ep.ID == PeerB && c.sched.IsAlive(PeerA) {
+						targetPeer = uint8(PeerA)
+					}
+				}
 				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				stopCancel := armWriteCancellation(c.ctx, conn)
 				err := protocol.WriteFrame(conn, &protocol.Frame{
 					Cmd:        protocol.CmdPaddingSync,
-					TargetPeer: protocol.PeerLocal,
+					TargetPeer: targetPeer,
 					PadLen:     padLen,
 				})
 				stopCancel()

@@ -67,13 +67,30 @@ func TestAttachDownlinkRejectsStaleLastAckSeq(t *testing.T) {
 	if _,err:=client.Read(b[:]);err==nil {t.Fatal("connection was not closed after stale LastAckSeq rejection")}
 }
 
-func TestAckFrameRollbackClosesSession(t *testing.T) {
-	mgr,s:=newOpenAckTestSession(t)
+func TestAckFrameRollbackIgnoredWhileInvalidAckClosesSession(t *testing.T) {
+	mgr, s := newOpenAckTestSession(t)
 	defer mgr.Close()
-	for i:=0;i<4;i++ {
-		if _,err:=s.ringBuf.Append(&protocol.Frame{Cmd:protocol.CmdData,Payload:[]byte{byte(i)}});err!=nil {t.Fatal(err)}
+	for i := 0; i < 4; i++ {
+		if _, err := s.ringBuf.Append(&protocol.Frame{Cmd: protocol.CmdData, Payload: []byte{byte(i)}}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got,ok:=s.ringBuf.ValidateAndAck(3);!ok||got!=3 {t.Fatalf("seed ack=(%d,%v), want (3,true)",got,ok)}
-	s.processLocalUplinkFrame(&protocol.Frame{Cmd:protocol.CmdAckSeq,Payload:EncodeUint32(2)})
-	if !s.closed.Load() {t.Fatal("session accepted a rolled-back ACK frame")}
+	if got, ok := s.ringBuf.ValidateAndAck(3); !ok || got != 3 {
+		t.Fatalf("seed ack=(%d,%v), want (3,true)", got, ok)
+	}
+	// A delayed older ACK from an asymmetric slow uplink path must be ignored
+	// without closing the session or moving the retained watermark backwards.
+	s.processLocalUplinkFrame(&protocol.Frame{Cmd: protocol.CmdAckSeq, Payload: EncodeUint32(2)})
+	if s.closed.Load() {
+		t.Fatal("delayed older ACK frame unexpectedly closed healthy session")
+	}
+	frames := s.ringBuf.ReplayFrom(0)
+	if len(frames) != 1 || frames[0].Seq != 4 {
+		t.Fatalf("delayed ACK mutated retained window: replay=%+v, want only seq 4", frames)
+	}
+	// Out-of-bounds future ACK must still close the session immediately.
+	s.processLocalUplinkFrame(&protocol.Frame{Cmd: protocol.CmdAckSeq, Payload: EncodeUint32(99)})
+	if !s.closed.Load() {
+		t.Fatal("future ACK frame did not close session")
+	}
 }

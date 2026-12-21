@@ -49,3 +49,20 @@ func TestSplitPolicyMergeAndValidation(t *testing.T) {
 		t.Fatalf("expected cache file to be persisted: %v", err)
 	}
 }
+
+func TestSplitPolicyFixedRoleModes(t *testing.T) {
+	for _, mode := range []string{"fixed_a_up_b_down", "fixed_b_up_a_down", "FIXED_A_UP_B_DOWN"} {
+		raw := []byte(`{"scheduler":{"role_mode":"` + mode + `"}}`)
+		pol, err := MergeSplitPolicyJSON(raw, nil)
+		if err != nil {
+			t.Fatalf("expected role_mode %q to pass validation, got: %v", mode, err)
+		}
+		if pol.Scheduler.RoleMode != mode {
+			t.Fatalf("role_mode = %q, want %q", pol.Scheduler.RoleMode, mode)
+		}
+	}
+	bad := []byte(`{"scheduler":{"role_mode":"fixed_invalid_mode"}}`)
+	if _, err := MergeSplitPolicyJSON(bad, nil); err == nil {
+		t.Fatal("expected unsupported role_mode to fail validation")
+	}
+}
