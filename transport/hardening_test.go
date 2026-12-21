@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xiaobaifafa/split-anytls/protocol"
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
 )
 
@@ -268,5 +269,273 @@ func TestAcceptRealityServerSlowlorisTimesOutCleanly(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("slowloris REALITY handshake hung indefinitely")
+	}
+}
+
+type remoteAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *remoteAddrConn) RemoteAddr() net.Addr {
+	return c.remote
+}
+
+func buildFakeClientHelloRecord(t *testing.T, serverName string) []byte {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	u := utls.UClient(c1, &utls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+	}, utls.HelloChrome_Auto)
+	if err := u.BuildHandshakeState(); err != nil {
+		t.Fatalf("BuildHandshakeState: %v", err)
+	}
+	rawHello := u.HandshakeState.Hello.Raw
+	rec := make([]byte, 5+len(rawHello))
+	rec[0] = 0x16
+	rec[1] = 0x03
+	rec[2] = 0x01
+	rec[3] = byte(len(rawHello) >> 8)
+	rec[4] = byte(len(rawHello))
+	copy(rec[5:], rawHello)
+	return rec
+}
+
+func TestAcceptRealityServerStalledTargetAndContextCancel(t *testing.T) {
+	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Silent TCP target: accepts connections and NEVER reads, forcing target.Write to block
+	// once the loopback send buffer fills.
+	stallTarget, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallTarget.Close()
+	stopTarget := make(chan struct{})
+	defer close(stopTarget)
+	go func() {
+		for {
+			c, acceptErr := stallTarget.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-stopTarget
+			}(c)
+		}
+	}()
+
+	cfg, err := BuildRealityServerConfig(protocol.RealityModeConfig{
+		Dest:        stallTarget.Addr().String(),
+		ServerNames: []string{"reality.test"},
+		PrivateKey:  base64.RawURLEncoding.EncodeToString(serverKey.Bytes()),
+		ShortIDs:    []string{"01020304"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	helloRec := buildFakeClientHelloRecord(t, "reality.test")
+
+	t.Run("stalled decoy target write times out", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			raw, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				done <- acceptErr
+				return
+			}
+			_, acceptErr = AcceptRealityServer(context.Background(), raw, cfg, 150*time.Millisecond, 350*time.Millisecond)
+			done <- acceptErr
+		}()
+
+		probe, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probe.Close()
+
+		go func() {
+			_, _ = probe.Write(helloRec)
+			blast := bytes.Repeat([]byte("X"), 64*1024)
+			for i := 0; i < 64; i++ {
+				if _, wErr := probe.Write(blast); wErr != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected stalled decoy proxy to terminate with error")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("AcceptRealityServer hung on stalled decoy target write")
+		}
+	})
+
+	t.Run("parent context cancel terminates active decoy proxy promptly", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		srvCtx, srvCancel := context.WithCancel(context.Background())
+		defer srvCancel()
+
+		done := make(chan error, 1)
+		go func() {
+			raw, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				done <- acceptErr
+				return
+			}
+			_, acceptErr = AcceptRealityServer(srvCtx, raw, cfg, 10*time.Second, 30*time.Second)
+			done <- acceptErr
+		}()
+
+		probe, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probe.Close()
+		_, _ = probe.Write(helloRec)
+
+		time.Sleep(80 * time.Millisecond)
+		srvCancel()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error after server context cancellation")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("AcceptRealityServer did not exit promptly after parent context cancel")
+		}
+	})
+}
+
+func TestSpliceFallbackPerIPLimitAndHalfCloseDrain(t *testing.T) {
+	fbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fbLn.Close()
+	stopBackend := make(chan struct{})
+	defer close(stopBackend)
+	go func() {
+		for {
+			c, acceptErr := fbLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-stopBackend
+			}(c)
+		}
+	}()
+
+	// 1. Per-IP guard limits single source IP to 2 concurrent fallback splices without blocking another IP.
+	guard := NewPreAuthGuard(4, 2)
+	ipA1 := &net.TCPAddr{IP: net.ParseIP("198.51.100.55"), Port: 40001}
+	ipA2 := &net.TCPAddr{IP: net.ParseIP("198.51.100.55"), Port: 40002}
+	ipA3 := &net.TCPAddr{IP: net.ParseIP("198.51.100.55"), Port: 40003}
+	ipB1 := &net.TCPAddr{IP: net.ParseIP("198.51.100.56"), Port: 40004}
+
+	c1, s1 := net.Pipe()
+	c2, s2 := net.Pipe()
+	c3, s3 := net.Pipe()
+	c4, s4 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	defer c3.Close()
+	defer c4.Close()
+
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	done3 := make(chan struct{})
+	done4 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		spliceFallbackWithOptions(&remoteAddrConn{Conn: s1, remote: ipA1}, "tcp://"+fbLn.Addr().String(), guard, 2*time.Second, 5*time.Second, 500*time.Millisecond)
+	}()
+	go func() {
+		defer close(done2)
+		spliceFallbackWithOptions(&remoteAddrConn{Conn: s2, remote: ipA2}, "tcp://"+fbLn.Addr().String(), guard, 2*time.Second, 5*time.Second, 500*time.Millisecond)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if active, _ := guard.Stats(); active == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active, _ := guard.Stats(); active != 2 {
+		t.Fatalf("expected 2 active fallback splices, got %d", active)
+	}
+
+	// 3rd connection from same IP must be rejected immediately.
+	go func() {
+		defer close(done3)
+		spliceFallbackWithOptions(&remoteAddrConn{Conn: s3, remote: ipA3}, "tcp://"+fbLn.Addr().String(), guard, 2*time.Second, 5*time.Second, 500*time.Millisecond)
+	}()
+	select {
+	case <-done3:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("3rd fallback connection from same IP bypassed per-IP limit")
+	}
+
+	// Another IP is still allowed.
+	go func() {
+		defer close(done4)
+		spliceFallbackWithOptions(&remoteAddrConn{Conn: s4, remote: ipB1}, "tcp://"+fbLn.Addr().String(), guard, 2*time.Second, 5*time.Second, 500*time.Millisecond)
+	}()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if active, ips := guard.Stats(); active == 3 && ips == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active, ips := guard.Stats(); active != 3 || ips != 2 {
+		t.Fatalf("expected (3 active, 2 IPs), got (%d, %d)", active, ips)
+	}
+
+	// 2. Half-close drain timer cleanly interrupts silent backend within halfCloseDrain.
+	start := time.Now()
+	_ = c1.Close()
+	_ = c2.Close()
+	_ = c4.Close()
+	for _, ch := range []chan struct{}{done1, done2, done4} {
+		select {
+		case <-ch:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("half-close drain timer did not terminate silent fallback backend")
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("half-close drain took %v, expected bounded exit", elapsed)
+	}
+	if active, ips := guard.Stats(); active != 0 || ips != 0 {
+		t.Fatalf("fallback guard leaked slots after exit: active=%d ips=%d", active, ips)
 	}
 }

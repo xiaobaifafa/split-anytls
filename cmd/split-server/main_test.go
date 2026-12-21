@@ -62,6 +62,7 @@ func TestInvalidPaddingAndWildcardMeshRejected(t *testing.T) {
 	badPaddings := []protocol.PaddingProfile{
 		{WindowPackets: -1},
 		{MinSplit: 500, MaxSplit: 200},
+		{MinSplit: 1, MaxSplit: 1},
 		{MinPad: 200, MaxPad: 100},
 		{MaxPad: protocol.MaxPadSize + 1},
 	}
@@ -147,7 +148,7 @@ func TestHandleAcceptedConnReleasesPreAuthBeforeSession(t *testing.T) {
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		handleAcceptedConn(context.Background(), server1, rel1, nil, "", protocol.PeerA, users, replay, connSem, mgr)
+		handleAcceptedConn(context.Background(), server1, rel1, nil, "", protocol.PeerA, false, users, replay, connSem, mgr)
 	}()
 
 	var nonce1, sid1 [16]byte
@@ -193,5 +194,60 @@ func TestHandleAcceptedConnReleasesPreAuthBeforeSession(t *testing.T) {
 	}
 	if len(connSem) != 0 {
 		t.Fatalf("connSem leaked after session exit: %d", len(connSem))
+	}
+}
+
+func TestHandleAcceptedConnStrictPeerBindingRejectsLegacy(t *testing.T) {
+	psk := []byte("split-server-strict-peer-psk")
+	users := protocol.NewUserStore()
+	users.ReplaceAll([]protocol.User{{ID: "u1", PSK: psk}})
+	replay := protocol.NewReplayCache(2*time.Minute, 1000)
+	defer replay.Close()
+
+	mgr := session.NewManager(session.ManagerConfig{LocalPeerID: protocol.PeerA})
+	defer mgr.Close()
+
+	guard := transport.NewPreAuthGuard(2, 2)
+	connSem := make(chan struct{}, 2)
+
+	client1, server1 := net.Pipe()
+	defer client1.Close()
+
+	rel1, ok := guard.Acquire(&net.TCPAddr{IP: net.ParseIP("198.51.100.2"), Port: 50002})
+	if !ok {
+		t.Fatal("pre-auth acquire failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleAcceptedConn(context.Background(), server1, rel1, nil, "", protocol.PeerA, true, users, replay, connSem, mgr)
+	}()
+
+	var nonce, sid [16]byte
+	_, _ = rand.Read(nonce[:])
+	_, _ = rand.Read(sid[:])
+	legacy := &protocol.AuthHeader{
+		UserHash:  protocol.DeriveUserHash(psk),
+		Timestamp: time.Now().Unix(),
+		Nonce:     nonce,
+		SessionID: sid,
+		Role:      protocol.RoleUp,
+		Version:   protocol.VersionV2,
+	}
+	raw := legacy.Encode(psk)
+	if _, err := client1.Write(raw[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("strict peer handler did not reject legacy header promptly")
+	}
+	if active, _ := guard.Stats(); active != 0 {
+		t.Fatalf("pre-auth slot leaked on strict reject: active=%d", active)
+	}
+	if len(connSem) != 0 {
+		t.Fatalf("legacy header unexpectedly occupied connSem: %d", len(connSem))
 	}
 }

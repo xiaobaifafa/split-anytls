@@ -18,7 +18,7 @@
 - `58..59` (2B): `Flags`（全部 16 位均受 `AuthTag` MAC 保护）
   - Bit `0`: `FlagEnablePadding`
   - Bit `1`: `FlagRequestPadSync`
-  - Bits `2..3`: `TargetPeer`（`0`=未绑定/旧版兼容，`1`=PeerA，`2`=PeerB，`3`=非法拒绝）。新版客户端强制写入目标节点 ID，服务端通过 `DecodeAndVerifyAuthForPeer` / `PeekAuthOrFallbackForPeer` 拒绝跨节点重放。
+  - Bits `2..3`: `TargetPeer`（`0`=未绑定/旧版兼容，`1`=PeerA，`2`=PeerB，`3`=非法拒绝）。新版客户端强制写入目标节点 ID，服务端通过 `DecodeAndVerifyAuthForPeer` / `PeekAuthOrFallbackForPeer` 拒绝跨节点重放；开启 `strict_peer_binding`（`DecodeAndVerifyAuthForPeerStrict` / `PeekAuthOrFallbackForPeerStrict`）后可拒绝未绑定旧版客户端。
   - Bits `4..15`: `AuthPadLen`（`0..1024` 字节）。客户端将 `80B AuthHeader` 与 `AuthPadLen` 字节密码学随机填充合并为**单次 Write** 发出，消除每条连接首条 TLS Application Data Record 恒为固定 80B 的统计指纹；服务端鉴权成功后立即读取并丢弃恰好 `AuthPadLen` 字节再进入帧循环。
 - `60..63` (4B): `LastAckSeq` (换链/切网零丢包续传序号)
 - `64..79` (16B): `AuthTag` = `HMAC-SHA256(sessionKey, Header[0:64])[:16]`，截断 16 字节。`sessionKey = HKDF-SHA256(IKM=UserPSK, salt=SessionID, info="split-anytls/protocol-v2/session-key", L=32)`。
@@ -26,8 +26,8 @@
 回落与预认证保护规则：
 - HTTP 方法前缀（`GET `、`POST`、`HEAD`、`PUT `、`DELE`、`OPTI`、`PATC`、`CONN`、`TRAC`、`PRI `）识别后立即通过 `PrefixConn` 回落。
 - 非 HTTP 前导在偏移 `56..59`（`Role`/`Version`/`Flags`）到齐后，如出现非法角色、版本、保留目标节点或超限 `AuthPadLen` 则立即回落；合法前导最多等待 `DefaultAuthHeaderTimeout`（`2s`）拼齐 80B。
-- 回落转发（`spliceFallback`）受全局并发上限（`512`）、空闲超时（`30s`）、连接总时长上限（`5m`）及半关闭排空超时（`5s`）约束，防止慢连接耗尽槽位。
-- 预认证并发受 `PreAuthGuard`（全局上限 + 单源 IP 上限默认 `16`）保护，鉴权完成即释放预认证槽位；REALITY 握手经 `ActivityConn` 实施空闲超时（`15s`）与代理总时长上限（`3m`），合法客户端握手完成后立即清除预认证超时，避免对主动探测产生短固定断流特征。
+- 回落转发（`spliceFallback`）受全局并发上限（`512`）与单源 IP 并发上限（默认 `16`）、空闲超时（`30s`）、连接总时长上限（`5m`）及半关闭排空超时（`15s`，到期强制打断读写）约束，防止单源慢连接耗尽槽位或截断正常慢响应。
+- 预认证并发受 `PreAuthGuard`（全局上限 + 单源 IP 上限默认 `16`）保护，鉴权完成即释放预认证槽位；REALITY 握手与透明回落经客户端侧及伪装目标侧双端 `ActivityConn` 实施空闲超时（`15s`）与强制关闭定时器（`3m`），并在服务端 `ctx` 取消时立即关闭双端连接；合法客户端握手完成后立即解除预认证钩子并清除超时。
 
 ## 3. 数据帧头 (`FrameHeader`, 14 Bytes)
 - `0` (1B): `Cmd` (`0x01` OPEN_STREAM, `0x02` DATA, `0x03` FIN, `0x04` RST, `0x05` WINDOW_UPDATE, `0x06` ACK_SEQ, `0x07` PADDING_SYNC, `0x08` DRAIN_CONN)
@@ -38,7 +38,7 @@
 - `12..13` (2B): `PadLen` (`0..4096`，发送端清零、接收端丢弃)
 
 ## 4. 对称首窗分片与内网封装 (`PeerMesh`, 32 Bytes Prefix)
-- 上行 TCP `CmdData` 在 `Shaper.WriteShaped` 窗口内按 `[MinSplit, MaxSplit]` 随机分片并填充 `[MinPad, MaxPad]`；下行 TCP `CmdData` 在写入 `DownlinkRingBuffer` 分配 `Seq` **之前**按当前下行连接窗口预算执行 `SplitPayloadLimited`，使每个下行分片天然携带独立单调 `Seq`，每次下行换链重新刷新窗口预算；UDP 数据报上下行均保持整包不拆分。
+- 上行 TCP `CmdData` 在 `Shaper.WriteShaped` 窗口内按 `[MinSplit, MaxSplit]`（启用分片时 `MinSplit >= 64`）随机分片并填充 `[MinPad, MaxPad]`；下行 TCP `CmdData` 在写入 `DownlinkRingBuffer` 分配 `Seq` **之前**先原子预留窗口预算再执行 `SplitPayloadLimited` 并通过 `AppendBatch` 全量原子入环，每次下行换链按未确认重放帧数校准新窗口预算；UDP 数据报上下行均保持整包不拆分。
 - 非本机落地帧剥离外部 Padding 后经 `PeerMesh` 透传：`[ SessionID(16B) | UserHash(16B) | FrameHeader(14B) | Payload ]`。
 
 ## 5. 运行时不变量

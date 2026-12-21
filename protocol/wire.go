@@ -179,9 +179,22 @@ func DecodeAndVerifyAuthScoped(
 
 // DecodeAndVerifyAuthForPeer 除完整鉴权外，还校验 Flags 中受 HMAC 保护的 TargetPeer 与
 // AuthPadLen 合法性；当服务端传入非零 expectedPeerID 且客户端绑定了不同 peer 时拒绝跨节点重放。
+// 默认兼容未绑定节点的旧版 v2 客户端（TargetPeer == 0），如需严格模式请调用 DecodeAndVerifyAuthForPeerStrict。
 func DecodeAndVerifyAuthForPeer(
 	raw []byte,
 	expectedPeerID uint8,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+) (*AuthHeader, error) {
+	return DecodeAndVerifyAuthForPeerStrict(raw, expectedPeerID, false, lookupPSK, checkReplay)
+}
+
+// DecodeAndVerifyAuthForPeerStrict 在 DecodeAndVerifyAuthForPeer 基础上支持 strictPeerBinding：
+// 开启后当 expectedPeerID 非零时同时拒绝未绑定节点（TargetPeer == 0）的旧版客户端。
+func DecodeAndVerifyAuthForPeerStrict(
+	raw []byte,
+	expectedPeerID uint8,
+	strictPeerBinding bool,
 	lookupPSK func([16]byte) ([]byte, bool),
 	checkReplay func(userHash, nonce [16]byte) bool,
 ) (*AuthHeader, error) {
@@ -236,9 +249,16 @@ func DecodeAndVerifyAuthForPeer(
 		return nil, ErrInvalidAuth
 	}
 
-	// 校验跨节点重放：客户端在 HMAC 内绑定了目标节点且与当前节点不符时立即拒绝
-	if expectedPeerID != PeerLocal && targetPeer != PeerLocal && targetPeer != expectedPeerID {
-		return nil, ErrPeerMismatch
+	// 校验跨节点重放：客户端在 HMAC 内绑定了目标节点且与当前节点不符时立即拒绝；
+	// 开启 strictPeerBinding 后同时拒绝未绑定节点的旧版客户端。
+	if expectedPeerID != PeerLocal {
+		if targetPeer == PeerLocal {
+			if strictPeerBinding {
+				return nil, ErrPeerMismatch
+			}
+		} else if targetPeer != expectedPeerID {
+			return nil, ErrPeerMismatch
+		}
 	}
 
 	// 严格在 HMAC 与节点绑定验证通过后再记录 Nonce，防止未鉴权攻击者或错节点重放污染防重放表

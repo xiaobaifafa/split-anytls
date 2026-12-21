@@ -20,6 +20,7 @@ const (
 	AddrIPv6   uint8 = 0x04
 
 	MaxPaddingWindowPackets = 256
+	MinValidSplitSize       = 64
 )
 
 var (
@@ -109,6 +110,9 @@ func (p PaddingProfile) Validate() error {
 	if p.MinSplit < 0 || p.MaxSplit < 0 || p.MaxSplit > MaxPayloadSize || p.MinSplit > p.MaxSplit {
 		return ErrInvalidPaddingProfile
 	}
+	if p.MaxSplit > 0 && p.MinSplit < MinValidSplitSize {
+		return ErrInvalidPaddingProfile
+	}
 	if p.MinPad < 0 || p.MaxPad < 0 || p.MaxPad > MaxPadSize || p.MinPad > p.MaxPad {
 		return ErrInvalidPaddingProfile
 	}
@@ -166,8 +170,15 @@ func SplitPayloadLimited(data []byte, p PaddingProfile, maxChunks int) [][]byte 
 	if len(data) == 0 {
 		return nil
 	}
-	if p.MaxSplit <= 0 || len(data) <= p.MaxSplit {
+	if p.MaxSplit < MinValidSplitSize || len(data) <= p.MaxSplit {
 		return [][]byte{data}
+	}
+	minSplit := p.MinSplit
+	if minSplit < MinValidSplitSize {
+		minSplit = MinValidSplitSize
+	}
+	if minSplit > p.MaxSplit {
+		minSplit = p.MaxSplit
 	}
 	var out [][]byte
 	for len(data) > 0 {
@@ -179,7 +190,7 @@ func SplitPayloadLimited(data []byte, p PaddingProfile, maxChunks int) [][]byte 
 			out = append(out, data)
 			break
 		}
-		chunkSize := randRange(p.MinSplit, p.MaxSplit)
+		chunkSize := randRange(minSplit, p.MaxSplit)
 		if chunkSize <= 0 || chunkSize > len(data) {
 			chunkSize = len(data)
 		}

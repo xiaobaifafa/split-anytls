@@ -53,7 +53,8 @@ AdminListen     string                  `json:"admin_listen"`
 AdminToken      string                  `json:"admin_token"`
 MaxConns        int                     `json:"max_conns"`
 MaxPreAuthConns int                     `json:"max_pre_auth_conns"`
-MaxPreAuthPerIP int                     `json:"max_pre_auth_per_ip"`
+MaxPreAuthPerIP   int                     `json:"max_pre_auth_per_ip"`
+StrictPeerBinding bool                    `json:"strict_peer_binding,omitempty"`
 SessionIdleSec  int                     `json:"session_idle_sec"`
 DownBufBytes    int                     `json:"down_buf_bytes"`
 Padding         protocol.PaddingProfile `json:"padding"`
@@ -463,7 +464,7 @@ _ = conn.Close()
 continue
 }
 
-go handleAcceptedConn(serverCtx, conn, releasePreAuth, realityCfg, cfg.Fallback, cfg.PeerID, users, replay, connSem, mgr)
+go handleAcceptedConn(serverCtx, conn, releasePreAuth, realityCfg, cfg.Fallback, cfg.PeerID, cfg.StrictPeerBinding, users, replay, connSem, mgr)
 }
 }()
 
@@ -488,6 +489,7 @@ func handleAcceptedConn(
 	realityCfg *reality.Config,
 	fallback string,
 	peerID uint8,
+	strictPeerBinding bool,
 	users *protocol.UserStore,
 	replay *protocol.ReplayCache,
 	connSem chan struct{},
@@ -501,7 +503,7 @@ func handleAcceptedConn(
 		}
 		c = realityConn
 	}
-	auth, err := transport.PeekAuthOrFallbackForPeer(c, fallback, peerID, users.LookupPSK, replay.CheckAndRecordForUser)
+	auth, err := transport.PeekAuthOrFallbackForPeerStrict(c, fallback, peerID, strictPeerBinding, users.LookupPSK, replay.CheckAndRecordForUser)
 	releasePreAuth()
 	if err != nil {
 		return

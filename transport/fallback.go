@@ -14,16 +14,17 @@ import (
 )
 
 const (
-	MaxConcurrentFallbacks = 512
+	MaxConcurrentFallbacks   = 512
+	DefaultMaxFallbackPerIP  = 16
 	DefaultAuthHeaderTimeout = 2 * time.Second
 	DefaultHandshakeTimeout  = 5 * time.Second
 	firstReadTotalTimeout    = DefaultAuthHeaderTimeout
-	fallbackHalfCloseDrain = 5 * time.Second
-	DefaultFallbackIdle    = 30 * time.Second
-	DefaultFallbackMaxDur  = 5 * time.Minute
+	DefaultFallbackHalfClose = 15 * time.Second
+	DefaultFallbackIdle      = 30 * time.Second
+	DefaultFallbackMaxDur    = 5 * time.Minute
 )
 
-var fallbackSem = make(chan struct{}, MaxConcurrentFallbacks)
+var fallbackGuard = NewPreAuthGuard(MaxConcurrentFallbacks, DefaultMaxFallbackPerIP)
 
 type PrefixConn struct {
 	net.Conn
@@ -117,7 +118,7 @@ func PeekAuthOrFallbackScopedWithTimeout(
 	checkReplay func(userHash, nonce [16]byte) bool,
 	headerTimeout time.Duration,
 ) (*protocol.AuthHeader, error) {
-	return PeekAuthOrFallbackForPeerWithTimeout(conn, fallbackTarget, protocol.PeerLocal, lookupPSK, checkReplay, headerTimeout)
+	return PeekAuthOrFallbackForPeerStrictWithTimeout(conn, fallbackTarget, protocol.PeerLocal, false, lookupPSK, checkReplay, headerTimeout)
 }
 
 // PeekAuthOrFallbackForPeer verifies AuthHeader with optional peer binding
@@ -130,7 +131,21 @@ func PeekAuthOrFallbackForPeer(
 	lookupPSK func([16]byte) ([]byte, bool),
 	checkReplay func(userHash, nonce [16]byte) bool,
 ) (*protocol.AuthHeader, error) {
-	return PeekAuthOrFallbackForPeerWithTimeout(conn, fallbackTarget, localPeerID, lookupPSK, checkReplay, DefaultAuthHeaderTimeout)
+	return PeekAuthOrFallbackForPeerStrictWithTimeout(conn, fallbackTarget, localPeerID, false, lookupPSK, checkReplay, DefaultAuthHeaderTimeout)
+}
+
+// PeekAuthOrFallbackForPeerStrict verifies AuthHeader with configurable strict
+// peer binding; when strictPeerBinding is true and localPeerID != 0, legacy
+// unbound (TargetPeer == 0) headers are also rejected to fallback.
+func PeekAuthOrFallbackForPeerStrict(
+	conn net.Conn,
+	fallbackTarget string,
+	localPeerID uint8,
+	strictPeerBinding bool,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+) (*protocol.AuthHeader, error) {
+	return PeekAuthOrFallbackForPeerStrictWithTimeout(conn, fallbackTarget, localPeerID, strictPeerBinding, lookupPSK, checkReplay, DefaultAuthHeaderTimeout)
 }
 
 // PeekAuthOrFallbackForPeerWithTimeout allows tests to inject a shorter header window.
@@ -138,6 +153,20 @@ func PeekAuthOrFallbackForPeerWithTimeout(
 	conn net.Conn,
 	fallbackTarget string,
 	localPeerID uint8,
+	lookupPSK func([16]byte) ([]byte, bool),
+	checkReplay func(userHash, nonce [16]byte) bool,
+	headerTimeout time.Duration,
+) (*protocol.AuthHeader, error) {
+	return PeekAuthOrFallbackForPeerStrictWithTimeout(conn, fallbackTarget, localPeerID, false, lookupPSK, checkReplay, headerTimeout)
+}
+
+// PeekAuthOrFallbackForPeerStrictWithTimeout allows callers and tests to specify
+// both strict peer binding and a custom header read timeout.
+func PeekAuthOrFallbackForPeerStrictWithTimeout(
+	conn net.Conn,
+	fallbackTarget string,
+	localPeerID uint8,
+	strictPeerBinding bool,
 	lookupPSK func([16]byte) ([]byte, bool),
 	checkReplay func(userHash, nonce [16]byte) bool,
 	headerTimeout time.Duration,
@@ -194,7 +223,7 @@ func PeekAuthOrFallbackForPeerWithTimeout(
 	}
 
 	if n == protocol.AuthHeaderSize {
-		if auth, err := protocol.DecodeAndVerifyAuthForPeer(buf, localPeerID, lookupPSK, checkReplay); err == nil {
+		if auth, err := protocol.DecodeAndVerifyAuthForPeerStrict(buf, localPeerID, strictPeerBinding, lookupPSK, checkReplay); err == nil {
 			if padLen := int(auth.AuthPadLen()); padLen > 0 {
 				_ = conn.SetReadDeadline(time.Now().Add(headerTimeout))
 				padErr := discardExact(conn, padLen)
@@ -262,6 +291,11 @@ func copyWithDeadlines(dst, src net.Conn, idle time.Duration, hardAt time.Time, 
 			if !hardAt.IsZero() && hardAt.Before(wdl) {
 				wdl = hardAt
 			}
+			if d := drainAt.Load(); d > 0 {
+				if dt := time.Unix(0, d); dt.Before(wdl) {
+					wdl = dt
+				}
+			}
 			_ = dst.SetWriteDeadline(wdl)
 			if err := writeFull(dst, buf[:n]); err != nil {
 				return
@@ -274,17 +308,22 @@ func copyWithDeadlines(dst, src net.Conn, idle time.Duration, hardAt time.Time, 
 }
 
 func spliceFallback(clientConn net.Conn, target string) {
-	spliceFallbackWithTimeouts(clientConn, target, DefaultFallbackIdle, DefaultFallbackMaxDur)
+	spliceFallbackWithOptions(clientConn, target, fallbackGuard, DefaultFallbackIdle, DefaultFallbackMaxDur, DefaultFallbackHalfClose)
 }
 
 func spliceFallbackWithTimeouts(clientConn net.Conn, target string, idle, maxDur time.Duration) {
+	spliceFallbackWithOptions(clientConn, target, fallbackGuard, idle, maxDur, DefaultFallbackHalfClose)
+}
+
+func spliceFallbackWithOptions(clientConn net.Conn, target string, guard *PreAuthGuard, idle, maxDur, halfCloseDrain time.Duration) {
 	defer clientConn.Close()
 
-	select {
-	case fallbackSem <- struct{}{}:
-		defer func() { <-fallbackSem }()
-	default:
-		return
+	if guard != nil {
+		release, ok := guard.Acquire(clientConn.RemoteAddr())
+		if !ok {
+			return
+		}
+		defer release()
 	}
 
 	backend, err := dialFallback(target)
@@ -298,6 +337,9 @@ func spliceFallbackWithTimeouts(clientConn net.Conn, target string, idle, maxDur
 	}
 	if maxDur <= 0 {
 		maxDur = DefaultFallbackMaxDur
+	}
+	if halfCloseDrain <= 0 {
+		halfCloseDrain = DefaultFallbackHalfClose
 	}
 	hardAt := time.Now().Add(maxDur)
 	hardTimer := time.AfterFunc(maxDur, func() {
@@ -326,14 +368,24 @@ func spliceFallbackWithTimeouts(clientConn net.Conn, target string, idle, maxDur
 
 	select {
 	case <-c2bDone:
-		dl := time.Now().Add(fallbackHalfCloseDrain)
+		dl := time.Now().Add(halfCloseDrain)
 		b2cDrain.Store(dl.UnixNano())
-		_ = backend.SetReadDeadline(dl)
+		drainTimer := time.AfterFunc(halfCloseDrain, func() {
+			now := time.Now()
+			_ = backend.SetDeadline(now)
+			_ = clientConn.SetDeadline(now)
+		})
 		<-b2cDone
+		drainTimer.Stop()
 	case <-b2cDone:
-		dl := time.Now().Add(fallbackHalfCloseDrain)
+		dl := time.Now().Add(halfCloseDrain)
 		c2bDrain.Store(dl.UnixNano())
-		_ = clientConn.SetReadDeadline(dl)
+		drainTimer := time.AfterFunc(halfCloseDrain, func() {
+			now := time.Now()
+			_ = clientConn.SetDeadline(now)
+			_ = backend.SetDeadline(now)
+		})
 		<-c2bDone
+		drainTimer.Stop()
 	}
 }

@@ -86,6 +86,55 @@ func (r *DownlinkRingBuffer) Append(f *protocol.Frame) (uint32, error) {
 	return seq, nil
 }
 
+// AppendBatch atomically checks both per-session and global downlink budgets
+// for all frames before assigning sequence numbers, preventing partial TCP
+// fragment commits when the buffer is saturated.
+func (r *DownlinkRingBuffer) AppendBatch(frames []*protocol.Frame) (uint32, error) {
+	if len(frames) == 0 {
+		return 0, nil
+	}
+	if len(frames) == 1 {
+		return r.Append(frames[0])
+	}
+
+	totalSz := 0
+	for _, f := range frames {
+		totalSz += frameMemSize(f)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return 0, ErrRingBufClosed
+	}
+	if r.curBytes+totalSz > r.maxBytes {
+		return 0, ErrRingBufFull
+	}
+	if r.globalCur != nil && r.globalMax > 0 {
+		if r.globalCur.Add(int64(totalSz)) > r.globalMax {
+			r.globalCur.Add(-int64(totalSz))
+			return 0, ErrRingBufFull
+		}
+	}
+
+	var lastSeq uint32
+	for _, f := range frames {
+		seq := r.nextSeq
+		r.nextSeq++
+		if r.nextSeq == 0 {
+			r.nextSeq = 1
+		}
+		f.Seq = seq
+		lastSeq = seq
+		r.lastAssigned = seq
+		r.hasAssigned = true
+		r.items = append(r.items, f)
+	}
+	r.curBytes += totalSz
+	return lastSeq, nil
+}
+
 func (r *DownlinkRingBuffer) Ack(ackSeq uint32) {
 	_, _ = r.ValidateAndAck(ackSeq)
 }
@@ -177,6 +226,23 @@ func (r *DownlinkRingBuffer) Clear() {
 	if r.globalCur != nil && freed > 0 {
 		r.globalCur.Add(-int64(freed))
 	}
+}
+
+// CountAfter returns the number of retained frames with Seq > afterSeq.
+func (r *DownlinkRingBuffer) CountAfter(afterSeq uint32) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.items) == 0 {
+		return 0
+	}
+	count := 0
+	for _, f := range r.items {
+		if afterSeq == 0 || seqAfter(f.Seq, afterSeq) {
+			count++
+		}
+	}
+	return count
 }
 
 func (r *DownlinkRingBuffer) ReplayFrom(afterSeq uint32) []*protocol.Frame {

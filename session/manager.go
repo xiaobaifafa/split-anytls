@@ -415,6 +415,7 @@ type Session struct {
 	ringBuf       *DownlinkRingBuffer
 	downNotify    chan struct{}
 	downWindowRem atomic.Int32
+	downWindowGen atomic.Uint64
 
 	connGen atomic.Uint64
 
@@ -600,6 +601,15 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 	gen := s.connGen.Add(1)
 	oldConn, oldCancel := s.downConn, s.downCancel
 	s.downGen, s.downCancel, s.downConn = gen, cancel, conn
+	// Account for already-queued frames that will be replayed through the new
+	// Shaper so downWindowRem stays aligned with the new connection's window.
+	pendingReplay := s.ringBuf.CountAfter(sentSeq)
+	initRem := s.mgr.cfg.Padding.WindowPackets - pendingReplay
+	if initRem < 0 {
+		initRem = 0
+	}
+	s.downWindowGen.Add(1)
+	s.downWindowRem.Store(int32(initRem))
 	s.downMu.Unlock()
 	if oldCancel != nil { oldCancel() }
 	if oldConn != nil { _ = oldConn.Close() }
@@ -612,7 +622,6 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 		_ = conn.Close()
 	}()
 
-	s.downWindowRem.Store(int32(s.mgr.cfg.Padding.WindowPackets))
 	shaper := protocol.NewShaper(s.mgr.cfg.Padding)
 
 	for {
@@ -637,75 +646,104 @@ func (s *Session) attachDownlink(conn net.Conn, lastAckSeq uint32) {
 	}
 }
 
-func (s *Session) consumeDownWindow(n int) {
-	if n <= 0 {
-		return
+// reserveDownWindow atomically reserves up to want packets from the current
+// downlink shaping window so concurrent streams cannot oversubscribe it.
+func (s *Session) reserveDownWindow(want int) int {
+	if want <= 0 {
+		return 0
 	}
 	for {
 		cur := s.downWindowRem.Load()
 		if cur <= 0 {
+			return 0
+		}
+		take := int32(want)
+		if take > cur {
+			take = cur
+		}
+		if s.downWindowRem.CompareAndSwap(cur, cur-take) {
+			return int(take)
+		}
+	}
+}
+
+func (s *Session) refundDownWindow(gen uint64, n int) {
+	if n <= 0 || s.downWindowGen.Load() != gen {
+		return
+	}
+	maxWin := int32(s.mgr.cfg.Padding.WindowPackets)
+	for {
+		if s.downWindowGen.Load() != gen {
 			return
 		}
-		next := cur - int32(n)
-		if next < 0 {
-			next = 0
+		cur := s.downWindowRem.Load()
+		next := cur + int32(n)
+		if next > maxWin {
+			next = maxWin
 		}
-		if s.downWindowRem.CompareAndSwap(cur, next) {
+		if next == cur || s.downWindowRem.CompareAndSwap(cur, next) {
 			return
 		}
 	}
 }
 
 // enqueueDownlinkTCPData splits TCP downlink payloads according to the active
-// PaddingProfile BEFORE RingBuffer sequence assignment so each fragment receives
-// a unique monotonic Seq and works seamlessly with ACK, replay, and rotation.
+// PaddingProfile BEFORE RingBuffer sequence assignment and commits all resulting
+// fragments atomically so each fragment receives a unique monotonic Seq without
+// risking partial-write TCP truncation.
 func (s *Session) enqueueDownlinkTCPData(streamID uint32, payload []byte) (int, error) {
 	if len(payload) == 0 {
 		return 0, nil
 	}
 	pad := s.mgr.cfg.Padding
 	var chunks [][]byte
-	if pad.MaxSplit > 0 && len(payload) > pad.MaxSplit {
+	if pad.MaxSplit >= protocol.MinValidSplitSize && len(payload) > pad.MaxSplit {
 		if !pad.StopAfterWindow {
 			chunks = protocol.SplitPayloadLimited(payload, pad, 0)
-		} else if rem := int(s.downWindowRem.Load()); rem > 0 {
-			chunks = protocol.SplitPayloadLimited(payload, pad, rem)
-			used := len(chunks)
-			if used > rem {
-				used = rem
+		} else if s.downWindowRem.Load() > 0 {
+			gen := s.downWindowGen.Load()
+			if reserved := s.reserveDownWindow(pad.WindowPackets); reserved > 0 {
+				chunks = protocol.SplitPayloadLimited(payload, pad, reserved)
+				if len(chunks) < reserved {
+					s.refundDownWindow(gen, reserved-len(chunks))
+				}
+			} else {
+				chunks = [][]byte{payload}
 			}
-			s.consumeDownWindow(used)
 		} else {
 			chunks = [][]byte{payload}
 		}
 	} else {
 		if pad.StopAfterWindow && s.downWindowRem.Load() > 0 {
-			s.consumeDownWindow(1)
+			s.reserveDownWindow(1)
 		}
 		chunks = [][]byte{payload}
 	}
 
-	written := 0
-	for _, chunk := range chunks {
-		if err := s.enqueueDownlink(&protocol.Frame{
+	frames := make([]*protocol.Frame, len(chunks))
+	for i, chunk := range chunks {
+		frames[i] = &protocol.Frame{
 			Cmd:      protocol.CmdData,
 			StreamID: streamID,
 			Payload:  chunk,
-		}); err != nil {
-			return written, err
 		}
-		written += len(chunk)
 	}
-	return written, nil
+	if err := s.enqueueDownlinkBatch(frames); err != nil {
+		return 0, err
+	}
+	return len(payload), nil
 }
 
-func (s *Session) enqueueDownlink(f *protocol.Frame) error {
+func (s *Session) enqueueDownlinkBatch(frames []*protocol.Frame) error {
+	if len(frames) == 0 {
+		return nil
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if s.closed.Load() {
 			return io.ErrClosedPipe
 		}
-		if _, err := s.ringBuf.Append(f); err == nil {
+		if _, err := s.ringBuf.AppendBatch(frames); err == nil {
 			select {
 			case s.downNotify <- struct{}{}:
 			default:
@@ -717,6 +755,34 @@ func (s *Session) enqueueDownlink(f *protocol.Frame) error {
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
+}
+
+func (s *Session) enqueueDownlink(f *protocol.Frame) error {
+	if s.mgr.cfg.Padding.StopAfterWindow && s.downWindowRem.Load() > 0 {
+		s.reserveDownWindow(1)
+	}
+	return s.enqueueDownlinkBatch([]*protocol.Frame{f})
+}
+
+// failStreamOnDownlinkError tears down st after an unrecoverable downlink queue
+// failure and guarantees the client observes either a CmdRst or a closed session
+// rather than hanging indefinitely.
+func (s *Session) failStreamOnDownlinkError(st *egressStream) {
+	s.closeStreamObj(st, false)
+	if s.closed.Load() {
+		return
+	}
+	if _, err := s.ringBuf.Append(&protocol.Frame{
+		Cmd:      protocol.CmdRst,
+		StreamID: st.id,
+	}); err == nil {
+		select {
+		case s.downNotify <- struct{}{}:
+		default:
+		}
+		return
+	}
+	s.closeAll()
 }
 
 func (s *Session) processLocalUplinkFrame(f *protocol.Frame) {
@@ -913,6 +979,7 @@ func (s *Session) readTargetLoop(st *egressStream, conn net.Conn) {
 						StreamID: st.id,
 						Payload:  payload,
 					}); enqErr != nil {
+						s.failStreamOnDownlinkError(st)
 						return
 					}
 					if s.mgr.cfg.OnTraffic != nil {
@@ -941,6 +1008,7 @@ func (s *Session) readTargetLoop(st *egressStream, conn net.Conn) {
 				s.mgr.cfg.OnTraffic(s.userHash, 0, int64(written))
 			}
 			if enqErr != nil {
+				s.failStreamOnDownlinkError(st)
 				return
 			}
 		}

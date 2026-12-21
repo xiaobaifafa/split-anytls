@@ -148,3 +148,69 @@ func TestRequestedPeerSecurityMode(t *testing.T) {
 		t.Fatalf("invalid json mode = %q, want empty", got)
 	}
 }
+
+func TestStrictPeerBindingAndMinSplitValidation(t *testing.T) {
+	psk := []byte("strict-peer-binding-psk")
+	users := NewUserStore()
+	users.ReplaceAll([]User{{ID: "u1", PSK: psk}})
+	replay := NewReplayCache(120*time.Second, 1000)
+	defer replay.Close()
+
+	var nonce, sid [16]byte
+	_, _ = rand.Read(nonce[:])
+	_, _ = rand.Read(sid[:])
+	legacy := &AuthHeader{
+		UserHash:  DeriveUserHash(psk),
+		Timestamp: time.Now().Unix(),
+		Nonce:     nonce,
+		SessionID: sid,
+		Role:      RoleUp,
+		Version:   VersionV2,
+	}
+	legacyRaw := legacy.Encode(psk)
+
+	// Strict mode rejects legacy unbound (TargetPeer == 0) headers before touching ReplayCache.
+	if _, err := DecodeAndVerifyAuthForPeerStrict(legacyRaw[:], PeerA, true, users.LookupPSK, replay.CheckAndRecordForUser); !errors.Is(err, ErrPeerMismatch) {
+		t.Fatalf("strict mode legacy verify err = %v, want ErrPeerMismatch", err)
+	}
+	if st := replay.Stats(); st.Entries != 0 {
+		t.Fatalf("strict peer rejection polluted replay cache: entries=%d", st.Entries)
+	}
+
+	// Bound PeerA header passes strict mode on PeerA.
+	var boundNonce [16]byte
+	_, _ = rand.Read(boundNonce[:])
+	bound := &AuthHeader{
+		UserHash:  DeriveUserHash(psk),
+		Timestamp: time.Now().Unix(),
+		Nonce:     boundNonce,
+		SessionID: sid,
+		Role:      RoleUp,
+		Version:   VersionV2,
+	}
+	bound.SetTargetPeer(PeerA)
+	boundRaw := bound.Encode(psk)
+	if _, err := DecodeAndVerifyAuthForPeerStrict(boundRaw[:], PeerA, true, users.LookupPSK, replay.CheckAndRecordForUser); err != nil {
+		t.Fatalf("strict mode bound PeerA auth failed: %v", err)
+	}
+
+	// MinSplit validation rejects pathological tiny split sizes while allowing disabled splitting (0/0).
+	if err := (PaddingProfile{MinSplit: 1, MaxSplit: 1}).Validate(); !errors.Is(err, ErrInvalidPaddingProfile) {
+		t.Fatalf("MinSplit=1,MaxSplit=1 validate err = %v, want ErrInvalidPaddingProfile", err)
+	}
+	if err := (PaddingProfile{MinSplit: 63, MaxSplit: 128}).Validate(); !errors.Is(err, ErrInvalidPaddingProfile) {
+		t.Fatalf("MinSplit=63,MaxSplit=128 validate err = %v, want ErrInvalidPaddingProfile", err)
+	}
+	if err := (PaddingProfile{MinSplit: 0, MaxSplit: 0}).Validate(); err != nil {
+		t.Fatalf("disabled splitting (0/0) unexpectedly rejected: %v", err)
+	}
+	if err := (PaddingProfile{MinSplit: 64, MaxSplit: 128}).Validate(); err != nil {
+		t.Fatalf("valid MinSplit=64,MaxSplit=128 rejected: %v", err)
+	}
+
+	// Unvalidated tiny profile passed directly to SplitPayloadLimited must not amplify into 1B frames.
+	data := bytes.Repeat([]byte("A"), 2048)
+	if parts := SplitPayloadLimited(data, PaddingProfile{MinSplit: 1, MaxSplit: 1}, 0); len(parts) != 1 || len(parts[0]) != len(data) {
+		t.Fatalf("unvalidated 1B split profile amplified into %d chunks", len(parts))
+	}
+}
